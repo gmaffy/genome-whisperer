@@ -99,23 +99,18 @@ VariantCalling followed by VariantAnnotation if you need to tune them.`,
 		opts.MinGQ = 20
 
 		// ---------------------------------- Check dependencies ---------------------------------- //
-		deps := []string{"bcftools", "tabix", "snpEff", "java"}
-		switch opts.Caller {
-		case "gatk":
-			deps = append(deps, "gatk")
-		case "deepvariant":
-			deps = append(deps, "docker")
-			if opts.Merger != "glnexus" {
-				return fmt.Errorf("use glnexus as the merger when the caller is deepvariant")
-			}
-		default:
-			return fmt.Errorf("caller must be gatk or deepvariant, got %q", opts.Caller)
-		}
-		if opts.Merger == "glnexus" {
-			deps = append(deps, "glnexus_cli", "bgzip")
+		deps, err := createSuperVcfDeps(opts.Caller, opts.Merger)
+		if err != nil {
+			return err
 		}
 		if depErr := utils.CheckDeps(deps); depErr != nil {
 			return fmt.Errorf("dependency check failed: %w", depErr)
+		}
+
+		// Validate annotation inputs up front so a bad --database, --prg or
+		// --gene-description-tsv fails immediately rather than after variant calling.
+		if err := annotation.ValidateSuperVcfInputs(db, desc, prg); err != nil {
+			return fmt.Errorf("annotation preflight failed: %w", err)
 		}
 
 		// -------------------------------- Variant calling -------------------------------------- //
@@ -138,6 +133,27 @@ VariantCalling followed by VariantAnnotation if you need to tune them.`,
 		color.Green("Super VCF(s) created: %v\n", superVcfs)
 		return nil
 	},
+}
+
+// createSuperVcfDeps returns the external binaries CreateSuperVcf requires for
+// the given caller/merger combination. gatk is always required because the
+// annotation stage runs gatk VariantsToTable regardless of which caller ran.
+func createSuperVcfDeps(caller, merger string) ([]string, error) {
+	deps := []string{"bcftools", "tabix", "snpEff", "java", "gatk"}
+	switch caller {
+	case "gatk":
+	case "deepvariant":
+		deps = append(deps, "docker")
+		if merger != "glnexus" {
+			return nil, fmt.Errorf("use glnexus as the merger when the caller is deepvariant")
+		}
+	default:
+		return nil, fmt.Errorf("caller must be gatk or deepvariant, got %q", caller)
+	}
+	if merger == "glnexus" {
+		deps = append(deps, "glnexus_cli", "bgzip")
+	}
+	return deps, nil
 }
 
 func init() {

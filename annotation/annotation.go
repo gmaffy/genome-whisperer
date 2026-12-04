@@ -17,6 +17,17 @@ import (
 	"strings"
 )
 
+const (
+	initialTSVBufBytes = 1024 * 1024
+	maxTSVLineBytes    = 100 * 1024 * 1024
+)
+
+type prgEntry struct {
+	percIdent    string
+	qlenMatchLen string
+	eval         string
+}
+
 func checkSnpEffDB(db string) error {
 	getDbCmdStr := fmt.Sprintf(`snpEff databases | grep "%s" | awk '{print $1}'`, db)
 	getDbCmd := exec.Command("bash", "-c", getDbCmdStr)
@@ -211,10 +222,13 @@ func splitEffColumns(effFile string) (error, string) {
 	}
 	defer inputFile.Close()
 	scanner := bufio.NewScanner(inputFile)
-	buf := make([]byte, 0, 1024*1024)
-	scanner.Buffer(buf, 100*1024*1024)
+	buf := make([]byte, 0, initialTSVBufBytes)
+	scanner.Buffer(buf, maxTSVLineBytes)
 
 	if !scanner.Scan() {
+		if err := scanner.Err(); err != nil {
+			return fmt.Errorf("error reading input file %s: %w", effFile, err), ""
+		}
 		return fmt.Errorf("input file %s is empty or has no header", effFile), ""
 	}
 	headerLine := scanner.Text()
@@ -253,7 +267,12 @@ func splitEffColumns(effFile string) (error, string) {
 	if err != nil {
 		return fmt.Errorf("failed to create output file %s: %w", outputFileName, err), ""
 	}
-	defer outputFile.Close()
+	closed := false
+	defer func() {
+		if !closed {
+			outputFile.Close()
+		}
+	}()
 
 	writer := bufio.NewWriter(outputFile)
 	_, err = writer.WriteString(newHeader + "\n")
@@ -307,9 +326,12 @@ func splitEffColumns(effFile string) (error, string) {
 		return fmt.Errorf("error reading input file: %w", err), ""
 	}
 
-	err = writer.Flush()
-	if err != nil {
-		return err, ""
+	if err := writer.Flush(); err != nil {
+		return fmt.Errorf("failed to flush output file %s: %w", outputFileName, err), ""
+	}
+	closed = true
+	if err := outputFile.Close(); err != nil {
+		return fmt.Errorf("failed to close output file %s: %w", outputFileName, err), ""
 	}
 	return nil, outputFileName
 }
@@ -321,27 +343,9 @@ func AddDescriptions(variants []string, desc string, bsaseq bool) (error, []stri
 	// ========================================== Read description file ============================================= //
 	fmt.Printf("Reading description file: %s ...............................\n", desc)
 
-	descFile, err := os.Open(desc)
+	geneDesc, err := readGeneDescriptions(desc)
 	if err != nil {
-		return fmt.Errorf("failed to open description file %s: %w", desc, err), nil
-	}
-	defer descFile.Close()
-
-	scanner := bufio.NewScanner(descFile)
-
-	buf := make([]byte, 0, 1024*1024)
-	scanner.Buffer(buf, 10*1024*1024)
-
-	geneDesc := make(map[string]string)
-
-	for scanner.Scan() {
-		fields := strings.Split(scanner.Text(), "\t")
-
-		if len(fields) < 2 {
-			return fmt.Errorf("description file %s invalid format", desc), nil
-		}
-
-		geneDesc[fields[0]] = fields[1]
+		return err, nil
 	}
 
 	fmt.Printf("Loaded %d gene descriptions\n-------------------------------------------------\n\n", len(geneDesc))
@@ -351,218 +355,236 @@ func AddDescriptions(variants []string, desc string, bsaseq bool) (error, []stri
 	var descTsvFiles []string
 
 	for _, variantFile := range variants {
-
-		var snpEffTsv io.Reader
-		var outputFileName string
-
-		// -------------------------------------------- Input detection --------------------------------------------- //
-
-		if strings.HasSuffix(variantFile, ".tsv") || strings.HasSuffix(variantFile, ".txt") {
-			fmt.Printf("Processing tsv file: %s\n\n", variantFile)
-
-			f, err := os.Open(variantFile)
-			if err != nil {
-				return fmt.Errorf("failed to open %s: %w", variantFile, err), nil
-			}
-			defer f.Close()
-
-			snpEffTsv = f
-			outputFileName = strings.TrimSuffix(strings.TrimSuffix(variantFile, ".tsv"), ".txt") + "_DESC.tsv"
-
-		} else if strings.HasSuffix(variantFile, ".vcf") || strings.HasSuffix(variantFile, ".vcf.gz") {
-			fmt.Printf("Processing vcf file: %s\n\n", variantFile)
-			fmt.Println("Converting VCF to table")
-
-			var variantTsvFile string
-
-			if strings.HasSuffix(variantFile, ".vcf") {
-				variantTsvFile = strings.TrimSuffix(variantFile, ".vcf") + ".tsv"
-			} else {
-				variantTsvFile = strings.TrimSuffix(variantFile, ".vcf.gz") + ".tsv"
-			}
-
-			var vtCmdStr string
-
-			if bsaseq {
-				vtCmdStr = fmt.Sprintf(
-					`gatk VariantsToTable -V %s -F CHROM -F POS -F REF -F ALT -F QUAL -F TYPE -GF GT -GF AD -GF DP -GF GQ -F EFF -O %s`,
-					variantFile, variantTsvFile)
-			} else {
-				vtCmdStr = fmt.Sprintf(
-					`gatk VariantsToTable -V %s -F CHROM -F POS -F REF -F ALT -F QUAL -F TYPE -GF GT -F EFF -O %s`,
-					variantFile, variantTsvFile)
-			}
-
-			if err := utils.RunBashCmdVerbose(vtCmdStr); err != nil {
-				return err, nil
-			}
-
-			sErr, splitFile := splitEffColumns(variantTsvFile)
-			if sErr != nil {
-				return sErr, nil
-			}
-
-			f, err := os.Open(splitFile)
-			if err != nil {
-				return fmt.Errorf("failed to open %s: %w", splitFile, err), nil
-			}
-			defer f.Close()
-
-			snpEffTsv = f
-			outputFileName = strings.TrimSuffix(splitFile, ".tsv") + "_DESC.tsv"
-
-		} else {
-			return fmt.Errorf("invalid variant file format: %s", variantFile), nil
-		}
-
-		// ====================================================== Output ============================================ //
-
-		out, err := os.Create(outputFileName)
+		outputFileName, err := addDescriptionsToFile(variantFile, desc, geneDesc, bsaseq)
 		if err != nil {
 			return err, nil
 		}
-		defer out.Close()
-
-		writer := bufio.NewWriter(out)
-
-		innerScanner := bufio.NewScanner(snpEffTsv)
-		innerScanner.Buffer(buf, 10*1024*1024)
-
-		// ----------------------------------------- Check variant file header ------------------------------------- //
-
-		if !innerScanner.Scan() {
-			return fmt.Errorf("file %s empty", variantFile), nil
-		}
-
-		headerLine := innerScanner.Text()
-		headers := strings.Split(headerLine, "\t")
-
-		geneIdx := -1
-		transIdx := -1
-
-		for i, h := range headers {
-			if h == "SNPEFF_GENE_NAME" {
-				geneIdx = i
-			}
-			if h == "SNPEFF_TRANSCRIPT_ID" {
-				transIdx = i
-			}
-		}
-
-		if geneIdx == -1 && transIdx == -1 {
-			return fmt.Errorf("neither SNPEFF_GENE_NAME nor SNPEFF_TRANSCRIPT_ID found"), nil
-		}
-
-		// ----------------------------- Read all rows to compare gene/transcript notation -------------------------- //
-
-		fmt.Println("Comparing gene/transcript names in variant file against ones in description file ...")
-
-		var allRows [][]string
-		genesInVariants := make(map[string]struct{})
-		transInVariants := make(map[string]struct{})
-
-		readBar := utils.NewBar(-1, "reading rows", progressbar.OptionThrottle(65*time.Millisecond))
-		for innerScanner.Scan() {
-			fields := strings.Split(innerScanner.Text(), "\t")
-			allRows = append(allRows, fields)
-
-			if geneIdx >= 0 && geneIdx < len(fields) {
-				genesInVariants[fields[geneIdx]] = struct{}{}
-			}
-			if transIdx >= 0 && transIdx < len(fields) {
-				transInVariants[fields[transIdx]] = struct{}{}
-			}
-			err := readBar.Add(1)
-			if err != nil {
-				return err, nil
-			}
-		}
-		err3 := readBar.Finish()
-		if err3 != nil {
-			return err3, nil
-		}
-
-		// Count overlaps with the description map
-		geneOverlap := 0
-		for g := range genesInVariants {
-			if _, ok := geneDesc[g]; ok {
-				geneOverlap++
-			}
-		}
-
-		transOverlap := 0
-		for t := range transInVariants {
-			if _, ok := geneDesc[t]; ok {
-				transOverlap++
-			}
-		}
-
-		// Decide lookup strategy, mirroring the Python priority logic
-		var useGeneIdx int
-		switch {
-		case geneOverlap > 0:
-			fmt.Println("YOUR GENE DESCRIPTION FILE HAS GENE NAMES ... using SNPEFF_GENE_NAME ...")
-			useGeneIdx = geneIdx
-		case transOverlap > 0:
-			fmt.Println("YOUR GENE DESCRIPTION FILE HAS TRANSCRIPT NAMES ... using SNPEFF_TRANSCRIPT_ID ...")
-			useGeneIdx = transIdx
-		default:
-			fmt.Printf("YOUR GENE_DESCRIPTION FILE %s HAS GENES THAT ARE IN A DIFFERENT FORMAT TO THE FORMAT OF YOUR VCF GENES ...\n", desc)
-			return fmt.Errorf("no overlap between variant gene/transcript IDs and description file keys"), nil
-		}
-
-		// ----------------------------------------------- Write output -------------------------------------------- //
-
-		fmt.Printf("\nWriting output to %s\n\n", outputFileName)
-
-		writer.WriteString(headerLine + "\tGENE_DESC\n")
-		writeBar := utils.NewBar(int64(len(allRows)), "writing output", progressbar.OptionThrottle(65*time.Millisecond))
-		for _, fields := range allRows {
-			description := "NA"
-
-			if useGeneIdx >= 0 && useGeneIdx < len(fields) {
-				if d, ok := geneDesc[fields[useGeneIdx]]; ok {
-					description = d
-				}
-			}
-
-			fields = append(fields, description)
-			writer.WriteString(strings.Join(fields, "\t") + "\n")
-			writeBar.Add(1)
-		}
-		writeBar.Finish()
-
-		writer.Flush()
-
 		descTsvFiles = append(descTsvFiles, outputFileName)
-
 		fmt.Printf("Created: %v\n\n", outputFileName)
 	}
 
 	return nil, descTsvFiles
 }
 
-func AddPrg(variants []string, prgBlastFile string, bsaseq bool) (error, []string) {
-	fmt.Println("Variants: ", variants)
-	fmt.Println("PRG Blast File: ", prgBlastFile)
+func addDescriptionsToFile(variantFile, desc string, geneDesc map[string]string, bsaseq bool) (string, error) {
+	var snpEffTsv io.Reader
+	var outputFileName string
 
-	// ========================================== Read PRG blast file ============================================= //
-	fmt.Printf("Reading PRG blast file: %s ...............................\n", prgBlastFile)
+	// -------------------------------------------- Input detection --------------------------------------------- //
 
+	if strings.HasSuffix(variantFile, ".tsv") || strings.HasSuffix(variantFile, ".txt") {
+		fmt.Printf("Processing tsv file: %s\n\n", variantFile)
+
+		f, err := os.Open(variantFile)
+		if err != nil {
+			return "", fmt.Errorf("failed to open %s: %w", variantFile, err)
+		}
+		defer f.Close()
+
+		snpEffTsv = f
+		outputFileName = strings.TrimSuffix(strings.TrimSuffix(variantFile, ".tsv"), ".txt") + "_DESC.tsv"
+
+	} else if strings.HasSuffix(variantFile, ".vcf") || strings.HasSuffix(variantFile, ".vcf.gz") {
+		fmt.Printf("Processing vcf file: %s\n\n", variantFile)
+		fmt.Println("Converting VCF to table")
+
+		var variantTsvFile string
+
+		if strings.HasSuffix(variantFile, ".vcf") {
+			variantTsvFile = strings.TrimSuffix(variantFile, ".vcf") + ".tsv"
+		} else {
+			variantTsvFile = strings.TrimSuffix(variantFile, ".vcf.gz") + ".tsv"
+		}
+
+		var vtCmdStr string
+
+		if bsaseq {
+			vtCmdStr = fmt.Sprintf(
+				`gatk VariantsToTable -V %s -F CHROM -F POS -F REF -F ALT -F QUAL -F TYPE -GF GT -GF AD -GF DP -GF GQ -F EFF -O %s`,
+				variantFile, variantTsvFile)
+		} else {
+			vtCmdStr = fmt.Sprintf(
+				`gatk VariantsToTable -V %s -F CHROM -F POS -F REF -F ALT -F QUAL -F TYPE -GF GT -F EFF -O %s`,
+				variantFile, variantTsvFile)
+		}
+
+		if err := utils.RunBashCmdVerbose(vtCmdStr); err != nil {
+			return "", err
+		}
+
+		sErr, splitFile := splitEffColumns(variantTsvFile)
+		if sErr != nil {
+			return "", sErr
+		}
+
+		f, err := os.Open(splitFile)
+		if err != nil {
+			return "", fmt.Errorf("failed to open %s: %w", splitFile, err)
+		}
+		defer f.Close()
+
+		snpEffTsv = f
+		outputFileName = strings.TrimSuffix(splitFile, ".tsv") + "_DESC.tsv"
+
+	} else {
+		return "", fmt.Errorf("invalid variant file format: %s", variantFile)
+	}
+
+	innerScanner := bufio.NewScanner(snpEffTsv)
+	innerScanner.Buffer(make([]byte, 0, initialTSVBufBytes), maxTSVLineBytes)
+
+	// ----------------------------------------- Check variant file header ------------------------------------- //
+
+	if !innerScanner.Scan() {
+		if err := innerScanner.Err(); err != nil {
+			return "", fmt.Errorf("reading %s: %w", variantFile, err)
+		}
+		return "", fmt.Errorf("file %s empty", variantFile)
+	}
+
+	headerLine := innerScanner.Text()
+	headers := strings.Split(headerLine, "\t")
+
+	geneIdx := -1
+	transIdx := -1
+
+	for i, h := range headers {
+		if h == "SNPEFF_GENE_NAME" {
+			geneIdx = i
+		}
+		if h == "SNPEFF_TRANSCRIPT_ID" {
+			transIdx = i
+		}
+	}
+
+	if geneIdx == -1 && transIdx == -1 {
+		return "", fmt.Errorf("neither SNPEFF_GENE_NAME nor SNPEFF_TRANSCRIPT_ID found")
+	}
+
+	// ----------------------------- Read all rows to compare gene/transcript notation -------------------------- //
+
+	fmt.Println("Comparing gene/transcript names in variant file against ones in description file ...")
+
+	var allRows [][]string
+	genesInVariants := make(map[string]struct{})
+	transInVariants := make(map[string]struct{})
+
+	readBar := utils.NewBar(-1, "reading rows", progressbar.OptionThrottle(65*time.Millisecond))
+	for innerScanner.Scan() {
+		fields := strings.Split(innerScanner.Text(), "\t")
+		allRows = append(allRows, fields)
+
+		if geneIdx >= 0 && geneIdx < len(fields) {
+			genesInVariants[fields[geneIdx]] = struct{}{}
+		}
+		if transIdx >= 0 && transIdx < len(fields) {
+			transInVariants[fields[transIdx]] = struct{}{}
+		}
+		if err := readBar.Add(1); err != nil {
+			return "", err
+		}
+	}
+	if err := innerScanner.Err(); err != nil {
+		return "", fmt.Errorf("reading %s: %w", variantFile, err)
+	}
+	if err := readBar.Finish(); err != nil {
+		return "", err
+	}
+
+	// Count overlaps with the description map
+	geneOverlap := 0
+	for g := range genesInVariants {
+		if _, ok := geneDesc[g]; ok {
+			geneOverlap++
+		}
+	}
+
+	transOverlap := 0
+	for t := range transInVariants {
+		if _, ok := geneDesc[t]; ok {
+			transOverlap++
+		}
+	}
+
+	// Decide lookup strategy, mirroring the Python priority logic
+	var useGeneIdx int
+	switch {
+	case geneOverlap > 0:
+		fmt.Println("YOUR GENE DESCRIPTION FILE HAS GENE NAMES ... using SNPEFF_GENE_NAME ...")
+		useGeneIdx = geneIdx
+	case transOverlap > 0:
+		fmt.Println("YOUR GENE DESCRIPTION FILE HAS TRANSCRIPT NAMES ... using SNPEFF_TRANSCRIPT_ID ...")
+		useGeneIdx = transIdx
+	default:
+		fmt.Printf("YOUR GENE_DESCRIPTION FILE %s HAS GENES THAT ARE IN A DIFFERENT FORMAT TO THE FORMAT OF YOUR VCF GENES ...\n", desc)
+		return "", fmt.Errorf("no overlap between variant gene/transcript IDs and description file keys")
+	}
+
+	// ----------------------------------------------- Write output -------------------------------------------- //
+
+	fmt.Printf("\nWriting output to %s\n\n", outputFileName)
+
+	out, err := os.Create(outputFileName)
+	if err != nil {
+		return "", err
+	}
+	closed := false
+	defer func() {
+		if !closed {
+			out.Close()
+		}
+	}()
+
+	writer := bufio.NewWriter(out)
+
+	if _, err := writer.WriteString(headerLine + "\tGENE_DESC\n"); err != nil {
+		return "", fmt.Errorf("writing header to %s: %w", outputFileName, err)
+	}
+	writeBar := utils.NewBar(int64(len(allRows)), "writing output", progressbar.OptionThrottle(65*time.Millisecond))
+	for _, fields := range allRows {
+		description := "NA"
+
+		if useGeneIdx >= 0 && useGeneIdx < len(fields) {
+			if d, ok := geneDesc[fields[useGeneIdx]]; ok {
+				description = d
+			}
+		}
+
+		fields = append(fields, description)
+		if _, err := writer.WriteString(strings.Join(fields, "\t") + "\n"); err != nil {
+			return "", fmt.Errorf("writing to %s: %w", outputFileName, err)
+		}
+		_ = writeBar.Add(1)
+	}
+	_ = writeBar.Finish()
+
+	if err := writer.Flush(); err != nil {
+		return "", fmt.Errorf("flushing %s: %w", outputFileName, err)
+	}
+	closed = true
+	if err := out.Close(); err != nil {
+		return "", fmt.Errorf("closing %s: %w", outputFileName, err)
+	}
+
+	return outputFileName, nil
+}
+
+// readPrgBlastFile reads a PRG BLAST top-hits TSV keyed by QseqID.
+func readPrgBlastFile(prgBlastFile string) (map[string]prgEntry, error) {
 	prgFile, err := os.Open(prgBlastFile)
 	if err != nil {
-		return fmt.Errorf("failed to open PRG blast file %s: %w", prgBlastFile, err), nil
+		return nil, fmt.Errorf("failed to open PRG blast file %s: %w", prgBlastFile, err)
 	}
 	defer prgFile.Close()
 
 	scanner := bufio.NewScanner(prgFile)
-	buf := make([]byte, 0, 1024*1024)
-	scanner.Buffer(buf, 10*1024*1024)
-
-	// ----------------------------------------- Read PRG header ------------------------------------------------- //
+	scanner.Buffer(make([]byte, 0, initialTSVBufBytes), maxTSVLineBytes)
 
 	if !scanner.Scan() {
-		return fmt.Errorf("PRG blast file %s is empty", prgBlastFile), nil
+		if err := scanner.Err(); err != nil {
+			return nil, fmt.Errorf("reading PRG blast file %s: %w", prgBlastFile, err)
+		}
+		return nil, fmt.Errorf("PRG blast file %s is empty", prgBlastFile)
 	}
 
 	prgHeaders := strings.Split(scanner.Text(), "\t")
@@ -605,23 +627,15 @@ func AddPrg(variants []string, prgBlastFile string, bsaseq bool) (error, []strin
 		missingCols = append(missingCols, "Eval")
 	}
 	if len(missingCols) > 0 {
-		return fmt.Errorf("PRG blast file missing required columns: %s", strings.Join(missingCols, ", ")), nil
+		return nil, fmt.Errorf("PRG blast file missing required columns: %s", strings.Join(missingCols, ", "))
 	}
 
-	// ----------------------------------------- Read PRG rows ---------------------------------------------------- //
-
-	type prgEntry struct {
-		percIdent    string
-		qlenMatchLen string
-		eval         string
-	}
-
+	maxIdx := max(qseqIdx, percIdentIdx, lengthIdx, qlenIdx, evalIdx)
 	prgMap := make(map[string]prgEntry)
 
 	for scanner.Scan() {
 		fields := strings.Split(scanner.Text(), "\t")
-
-		if qseqIdx >= len(fields) || lengthIdx >= len(fields) || qlenIdx >= len(fields) {
+		if len(fields) <= maxIdx {
 			continue
 		}
 
@@ -634,6 +648,24 @@ func AddPrg(variants []string, prgBlastFile string, bsaseq bool) (error, []strin
 			eval:         fields[evalIdx],
 		}
 	}
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("reading PRG blast file %s: %w", prgBlastFile, err)
+	}
+
+	return prgMap, nil
+}
+
+func AddPrg(variants []string, prgBlastFile string, bsaseq bool) (error, []string) {
+	fmt.Println("Variants: ", variants)
+	fmt.Println("PRG Blast File: ", prgBlastFile)
+
+	// ========================================== Read PRG blast file ============================================= //
+	fmt.Printf("Reading PRG blast file: %s ...............................\n", prgBlastFile)
+
+	prgMap, err := readPrgBlastFile(prgBlastFile)
+	if err != nil {
+		return err, nil
+	}
 
 	fmt.Printf("Loaded %d PRG entries\n-------------------------------------------------\n\n", len(prgMap))
 
@@ -642,191 +674,218 @@ func AddPrg(variants []string, prgBlastFile string, bsaseq bool) (error, []strin
 	var prgTsvFiles []string
 
 	for _, variantFile := range variants {
-
-		var snpEffTsv io.Reader
-		var outputFileName string
-
-		// -------------------------------------------- Input detection ------------------------------------------- //
-
-		if strings.HasSuffix(variantFile, ".tsv") || strings.HasSuffix(variantFile, ".txt") {
-			fmt.Printf("Processing tsv file: %s\n\n", variantFile)
-
-			f, err := os.Open(variantFile)
-			if err != nil {
-				return fmt.Errorf("failed to open %s: %w", variantFile, err), nil
-			}
-			defer f.Close()
-
-			snpEffTsv = f
-			outputFileName = strings.TrimSuffix(strings.TrimSuffix(variantFile, ".tsv"), ".txt") + "_PRG.tsv"
-
-		} else if strings.HasSuffix(variantFile, ".vcf") || strings.HasSuffix(variantFile, ".vcf.gz") {
-			fmt.Printf("Processing vcf file: %s\n\n", variantFile)
-			fmt.Println("Converting VCF to table ...")
-
-			var variantTsvFile string
-			if strings.HasSuffix(variantFile, ".vcf") {
-				variantTsvFile = strings.TrimSuffix(variantFile, ".vcf") + ".tsv"
-			} else {
-				variantTsvFile = strings.TrimSuffix(variantFile, ".vcf.gz") + ".tsv"
-			}
-
-			var vtCmdStr string
-			if bsaseq {
-				vtCmdStr = fmt.Sprintf(
-					`gatk VariantsToTable -V %s -F CHROM -F POS -F REF -F ALT -F QUAL -F TYPE -GF GT -GF AD -GF DP -GF GQ -F EFF -O %s`,
-					variantFile, variantTsvFile)
-			} else {
-				vtCmdStr = fmt.Sprintf(
-					`gatk VariantsToTable -V %s -F CHROM -F POS -F REF -F ALT -F QUAL -F TYPE -GF GT -F EFF -O %s`,
-					variantFile, variantTsvFile)
-			}
-
-			if err := utils.RunBashCmdVerbose(vtCmdStr); err != nil {
-				return err, nil
-			}
-
-			sErr, splitFile := splitEffColumns(variantTsvFile)
-			if sErr != nil {
-				return sErr, nil
-			}
-
-			f, err := os.Open(splitFile)
-			if err != nil {
-				return fmt.Errorf("failed to open %s: %w", splitFile, err), nil
-			}
-			defer f.Close()
-
-			snpEffTsv = f
-			outputFileName = strings.TrimSuffix(splitFile, ".tsv") + "_PRG.tsv"
-
-		} else {
-			return fmt.Errorf("invalid variant file format: %s", variantFile), nil
-		}
-
-		// ----------------------------------------- Check variant file header ------------------------------------ //
-
-		innerScanner := bufio.NewScanner(snpEffTsv)
-		innerScanner.Buffer(buf, 10*1024*1024)
-
-		if !innerScanner.Scan() {
-			return fmt.Errorf("file %s is empty", variantFile), nil
-		}
-
-		headerLine := innerScanner.Text()
-		headers := strings.Split(headerLine, "\t")
-
-		geneIdx := -1
-		transIdx := -1
-
-		for i, h := range headers {
-			if h == "SNPEFF_GENE_NAME" {
-				geneIdx = i
-			}
-			if h == "SNPEFF_TRANSCRIPT_ID" {
-				transIdx = i
-			}
-		}
-
-		if geneIdx == -1 && transIdx == -1 {
-			return fmt.Errorf("neither SNPEFF_GENE_NAME nor SNPEFF_TRANSCRIPT_ID found in %s", variantFile), nil
-		}
-
-		// ----------------------------- Read all rows and collect gene/transcript sets ---------------------------- //
-
-		fmt.Println("Comparing gene/transcript names in variant file against PRG file ...")
-
-		var allRows [][]string
-		genesInVariants := make(map[string]struct{})
-		transInVariants := make(map[string]struct{})
-
-		readBar := utils.NewBar(-1, "reading rows", progressbar.OptionThrottle(65*time.Millisecond))
-		for innerScanner.Scan() {
-			fields := strings.Split(innerScanner.Text(), "\t")
-			allRows = append(allRows, fields)
-
-			if geneIdx >= 0 && geneIdx < len(fields) {
-				genesInVariants[fields[geneIdx]] = struct{}{}
-			}
-			if transIdx >= 0 && transIdx < len(fields) {
-				transInVariants[fields[transIdx]] = struct{}{}
-			}
-			readBar.Add(1)
-		}
-		readBar.Finish()
-
-		// ----------------------------- Check overlap and decide lookup column ------------------------------------ //
-
-		geneOverlap := 0
-		for g := range genesInVariants {
-			if _, ok := prgMap[g]; ok {
-				geneOverlap++
-			}
-		}
-
-		transOverlap := 0
-		for t := range transInVariants {
-			if _, ok := prgMap[t]; ok {
-				transOverlap++
-			}
-		}
-
-		var useIdx int
-		switch {
-		case geneOverlap > 0:
-			fmt.Println("PRG file uses GENE NAMES ... using SNPEFF_GENE_NAME ...")
-			useIdx = geneIdx
-		case transOverlap > 0:
-			fmt.Println("PRG file uses TRANSCRIPT IDs ... using SNPEFF_TRANSCRIPT_ID ...")
-			useIdx = transIdx
-		default:
-			fmt.Println("YOUR PRG FILE GENES ARE IN A DIFFERENT FORMAT TO THE FORMAT OF YOUR VCF GENES ...")
-			fmt.Println("Re format your PRG FILE gene names to match those in GATK VCF file ...")
-			return fmt.Errorf("no overlap between variant gene/transcript IDs and PRG QseqID"), nil
-		}
-
-		// ----------------------------------------------- Write output ------------------------------------------- //
-
-		out, err := os.Create(outputFileName)
+		outputFileName, err := addPrgToFile(variantFile, prgMap, bsaseq)
 		if err != nil {
 			return err, nil
 		}
-		defer out.Close()
-
-		writer := bufio.NewWriter(out)
-
-		writer.WriteString(headerLine + "\tPercIdent\tQLEN/MATCH_LEN\tEval\n")
-
-		fmt.Printf("\nWriting output to %s\n\n", outputFileName)
-
-		writeBar := utils.NewBar(int64(len(allRows)), "writing output", progressbar.OptionThrottle(65*time.Millisecond))
-		for _, fields := range allRows {
-			percIdent := "0"
-			qlenMatchLen := "0"
-			eval := "0"
-
-			if useIdx >= 0 && useIdx < len(fields) {
-				if entry, ok := prgMap[fields[useIdx]]; ok {
-					percIdent = entry.percIdent
-					qlenMatchLen = entry.qlenMatchLen
-					eval = entry.eval
-				}
-			}
-
-			fields = append(fields, percIdent, qlenMatchLen, eval)
-			writer.WriteString(strings.Join(fields, "\t") + "\n")
-			writeBar.Add(1)
-		}
-		writeBar.Finish()
-
-		writer.Flush()
-
 		prgTsvFiles = append(prgTsvFiles, outputFileName)
-
 		fmt.Printf("\nCreated: %s\n", outputFileName)
 	}
 
 	return nil, prgTsvFiles
+}
+
+func addPrgToFile(variantFile string, prgMap map[string]prgEntry, bsaseq bool) (string, error) {
+	var snpEffTsv io.Reader
+	var outputFileName string
+
+	// -------------------------------------------- Input detection ------------------------------------------- //
+
+	if strings.HasSuffix(variantFile, ".tsv") || strings.HasSuffix(variantFile, ".txt") {
+		fmt.Printf("Processing tsv file: %s\n\n", variantFile)
+
+		f, err := os.Open(variantFile)
+		if err != nil {
+			return "", fmt.Errorf("failed to open %s: %w", variantFile, err)
+		}
+		defer f.Close()
+
+		snpEffTsv = f
+		outputFileName = strings.TrimSuffix(strings.TrimSuffix(variantFile, ".tsv"), ".txt") + "_PRG.tsv"
+
+	} else if strings.HasSuffix(variantFile, ".vcf") || strings.HasSuffix(variantFile, ".vcf.gz") {
+		fmt.Printf("Processing vcf file: %s\n\n", variantFile)
+		fmt.Println("Converting VCF to table ...")
+
+		var variantTsvFile string
+		if strings.HasSuffix(variantFile, ".vcf") {
+			variantTsvFile = strings.TrimSuffix(variantFile, ".vcf") + ".tsv"
+		} else {
+			variantTsvFile = strings.TrimSuffix(variantFile, ".vcf.gz") + ".tsv"
+		}
+
+		var vtCmdStr string
+		if bsaseq {
+			vtCmdStr = fmt.Sprintf(
+				`gatk VariantsToTable -V %s -F CHROM -F POS -F REF -F ALT -F QUAL -F TYPE -GF GT -GF AD -GF DP -GF GQ -F EFF -O %s`,
+				variantFile, variantTsvFile)
+		} else {
+			vtCmdStr = fmt.Sprintf(
+				`gatk VariantsToTable -V %s -F CHROM -F POS -F REF -F ALT -F QUAL -F TYPE -GF GT -F EFF -O %s`,
+				variantFile, variantTsvFile)
+		}
+
+		if err := utils.RunBashCmdVerbose(vtCmdStr); err != nil {
+			return "", err
+		}
+
+		sErr, splitFile := splitEffColumns(variantTsvFile)
+		if sErr != nil {
+			return "", sErr
+		}
+
+		f, err := os.Open(splitFile)
+		if err != nil {
+			return "", fmt.Errorf("failed to open %s: %w", splitFile, err)
+		}
+		defer f.Close()
+
+		snpEffTsv = f
+		outputFileName = strings.TrimSuffix(splitFile, ".tsv") + "_PRG.tsv"
+
+	} else {
+		return "", fmt.Errorf("invalid variant file format: %s", variantFile)
+	}
+
+	// ----------------------------------------- Check variant file header ------------------------------------ //
+
+	innerScanner := bufio.NewScanner(snpEffTsv)
+	innerScanner.Buffer(make([]byte, 0, initialTSVBufBytes), maxTSVLineBytes)
+
+	if !innerScanner.Scan() {
+		if err := innerScanner.Err(); err != nil {
+			return "", fmt.Errorf("reading %s: %w", variantFile, err)
+		}
+		return "", fmt.Errorf("file %s is empty", variantFile)
+	}
+
+	headerLine := innerScanner.Text()
+	headers := strings.Split(headerLine, "\t")
+
+	geneIdx := -1
+	transIdx := -1
+
+	for i, h := range headers {
+		if h == "SNPEFF_GENE_NAME" {
+			geneIdx = i
+		}
+		if h == "SNPEFF_TRANSCRIPT_ID" {
+			transIdx = i
+		}
+	}
+
+	if geneIdx == -1 && transIdx == -1 {
+		return "", fmt.Errorf("neither SNPEFF_GENE_NAME nor SNPEFF_TRANSCRIPT_ID found in %s", variantFile)
+	}
+
+	// ----------------------------- Read all rows and collect gene/transcript sets ---------------------------- //
+
+	fmt.Println("Comparing gene/transcript names in variant file against PRG file ...")
+
+	var allRows [][]string
+	genesInVariants := make(map[string]struct{})
+	transInVariants := make(map[string]struct{})
+
+	readBar := utils.NewBar(-1, "reading rows", progressbar.OptionThrottle(65*time.Millisecond))
+	for innerScanner.Scan() {
+		fields := strings.Split(innerScanner.Text(), "\t")
+		allRows = append(allRows, fields)
+
+		if geneIdx >= 0 && geneIdx < len(fields) {
+			genesInVariants[fields[geneIdx]] = struct{}{}
+		}
+		if transIdx >= 0 && transIdx < len(fields) {
+			transInVariants[fields[transIdx]] = struct{}{}
+		}
+		_ = readBar.Add(1)
+	}
+	if err := innerScanner.Err(); err != nil {
+		return "", fmt.Errorf("reading %s: %w", variantFile, err)
+	}
+	_ = readBar.Finish()
+
+	// ----------------------------- Check overlap and decide lookup column ------------------------------------ //
+
+	geneOverlap := 0
+	for g := range genesInVariants {
+		if _, ok := prgMap[g]; ok {
+			geneOverlap++
+		}
+	}
+
+	transOverlap := 0
+	for t := range transInVariants {
+		if _, ok := prgMap[t]; ok {
+			transOverlap++
+		}
+	}
+
+	var useIdx int
+	switch {
+	case geneOverlap > 0:
+		fmt.Println("PRG file uses GENE NAMES ... using SNPEFF_GENE_NAME ...")
+		useIdx = geneIdx
+	case transOverlap > 0:
+		fmt.Println("PRG file uses TRANSCRIPT IDs ... using SNPEFF_TRANSCRIPT_ID ...")
+		useIdx = transIdx
+	default:
+		fmt.Println("YOUR PRG FILE GENES ARE IN A DIFFERENT FORMAT TO THE FORMAT OF YOUR VCF GENES ...")
+		fmt.Println("Re format your PRG FILE gene names to match those in GATK VCF file ...")
+		return "", fmt.Errorf("no overlap between variant gene/transcript IDs and PRG QseqID")
+	}
+
+	// ----------------------------------------------- Write output ------------------------------------------- //
+
+	out, err := os.Create(outputFileName)
+	if err != nil {
+		return "", err
+	}
+	closed := false
+	defer func() {
+		if !closed {
+			out.Close()
+		}
+	}()
+
+	writer := bufio.NewWriter(out)
+
+	if _, err := writer.WriteString(headerLine + "\tPercIdent\tQLEN/MATCH_LEN\tEval\n"); err != nil {
+		return "", fmt.Errorf("writing header to %s: %w", outputFileName, err)
+	}
+
+	fmt.Printf("\nWriting output to %s\n\n", outputFileName)
+
+	writeBar := utils.NewBar(int64(len(allRows)), "writing output", progressbar.OptionThrottle(65*time.Millisecond))
+	for _, fields := range allRows {
+		percIdent := "0"
+		qlenMatchLen := "0"
+		eval := "0"
+
+		if useIdx >= 0 && useIdx < len(fields) {
+			if entry, ok := prgMap[fields[useIdx]]; ok {
+				percIdent = entry.percIdent
+				qlenMatchLen = entry.qlenMatchLen
+				eval = entry.eval
+			}
+		}
+
+		fields = append(fields, percIdent, qlenMatchLen, eval)
+		if _, err := writer.WriteString(strings.Join(fields, "\t") + "\n"); err != nil {
+			return "", fmt.Errorf("writing to %s: %w", outputFileName, err)
+		}
+		_ = writeBar.Add(1)
+	}
+	_ = writeBar.Finish()
+
+	if err := writer.Flush(); err != nil {
+		return "", fmt.Errorf("flushing %s: %w", outputFileName, err)
+	}
+	closed = true
+	if err := out.Close(); err != nil {
+		return "", fmt.Errorf("closing %s: %w", outputFileName, err)
+	}
+
+	return outputFileName, nil
 }
 
 func inputDetection(variantFile string, bsaseq bool) (error, string, string) {
@@ -889,7 +948,7 @@ func readGeneDescriptions(desc string) (map[string]string, error) {
 	defer descFile.Close()
 
 	descScanner := bufio.NewScanner(descFile)
-	descScanner.Buffer(make([]byte, 0, 1024*1024), 10*1024*1024)
+	descScanner.Buffer(make([]byte, 0, initialTSVBufBytes), maxTSVLineBytes)
 
 	geneDesc := make(map[string]string)
 	for descScanner.Scan() {
@@ -905,14 +964,41 @@ func readGeneDescriptions(desc string) (map[string]string, error) {
 	return geneDesc, nil
 }
 
-// CreateSuperVcf runs snpEff on the variants and adds PRG hits and, when desc is
-// non-empty, gene descriptions. Without desc the Description column is kept
-// (so the table layout never changes) and filled with NA.
+// ValidateSuperVcfInputs checks that the snpEff database is available and that
+// any supplied description or PRG BLAST files can be opened and parsed. Call
+// this before a long-running pipeline so bad annotation inputs fail fast.
+func ValidateSuperVcfInputs(db, desc, prgBlastFile string) error {
+	if db == "" {
+		return fmt.Errorf("a snpEff database is required: pass --database")
+	}
+	if desc != "" {
+		if _, err := readGeneDescriptions(desc); err != nil {
+			return err
+		}
+	}
+	if prgBlastFile != "" {
+		if _, err := readPrgBlastFile(prgBlastFile); err != nil {
+			return err
+		}
+	}
+	if _, _, err := snpEffPaths(); err != nil {
+		return err
+	}
+	if err := checkSnpEffDB(db); err != nil {
+		return err
+	}
+	return nil
+}
+
+// CreateSuperVcf runs snpEff on the variants and adds PRG hits (when
+// prgBlastFile is non-empty) and gene descriptions (when desc is non-empty).
+// When either optional file is omitted, its columns are still written (so the
+// table layout never changes) using default placeholder values.
 func CreateSuperVcf(variants []string, db string, bsaseq bool, desc string, prgBlastFile string) (error, []string) {
 	fmt.Println("Variants: ", variants)
 
-	// The description file is optional. When given, read it before snpEff runs
-	// so a bad path or format fails fast instead of after the slow step.
+	// Both sidecar files are optional. When given, read and validate them before
+	// snpEff runs so a bad path or format fails fast instead of after the slow step.
 	var geneDesc map[string]string
 	if desc == "" {
 		fmt.Print("No --gene-description-tsv given: skipping gene descriptions (Description column will be NA)\n\n")
@@ -926,6 +1012,19 @@ func CreateSuperVcf(variants []string, db string, bsaseq bool, desc string, prgB
 		fmt.Printf("Loaded %d gene descriptions\n-------------------------------------------------\n\n", len(geneDesc))
 	}
 
+	var prgMap map[string]prgEntry
+	if prgBlastFile == "" {
+		fmt.Print("No --prg given: skipping PRG hits (PRG columns will be 0)\n\n")
+	} else {
+		fmt.Printf("Reading PRG blast file: %s ...............................\n", prgBlastFile)
+		var pErr error
+		prgMap, pErr = readPrgBlastFile(prgBlastFile)
+		if pErr != nil {
+			return pErr, nil
+		}
+		fmt.Printf("Loaded %d PRG entries\n-------------------------------------------------\n\n", len(prgMap))
+	}
+
 	// =============================================== Run SnpEff =================================================== //
 	fmt.Println("Running SnpEff ...")
 	err, snpEffTsvFiles, _ := RunSnpEff(variants, db, bsaseq)
@@ -935,270 +1034,206 @@ func CreateSuperVcf(variants []string, db string, bsaseq bool, desc string, prgB
 		return err, []string{}
 	}
 
-	// ========================================== Read PRG blast file ============================================= //
-	fmt.Printf("Reading PRG blast file: %s ...............................\n", prgBlastFile)
-
-	prgFile, err := os.Open(prgBlastFile)
-	if err != nil {
-		return fmt.Errorf("failed to open PRG blast file %s: %w", prgBlastFile, err), nil
-	}
-	defer prgFile.Close()
-
-	scanner := bufio.NewScanner(prgFile)
-	buf := make([]byte, 0, 1024*1024)
-	scanner.Buffer(buf, 10*1024*1024)
-
-	// ----------------------------------------- Read PRG header ------------------------------------------------- //
-
-	if !scanner.Scan() {
-		return fmt.Errorf("PRG blast file %s is empty", prgBlastFile), nil
-	}
-
-	prgHeaders := strings.Split(scanner.Text(), "\t")
-
-	qseqIdx := -1
-	percIdentIdx := -1
-	lengthIdx := -1
-	qlenIdx := -1
-	evalIdx := -1
-
-	for i, h := range prgHeaders {
-		switch h {
-		case "QseqID":
-			qseqIdx = i
-		case "PercIdent":
-			percIdentIdx = i
-		case "Length":
-			lengthIdx = i
-		case "Qlen":
-			qlenIdx = i
-		case "Eval":
-			evalIdx = i
-		}
-	}
-
-	missingCols := []string{}
-	if qseqIdx == -1 {
-		missingCols = append(missingCols, "QseqID")
-	}
-	if percIdentIdx == -1 {
-		missingCols = append(missingCols, "PercIdent")
-	}
-	if lengthIdx == -1 {
-		missingCols = append(missingCols, "Length")
-	}
-	if qlenIdx == -1 {
-		missingCols = append(missingCols, "Qlen")
-	}
-	if evalIdx == -1 {
-		missingCols = append(missingCols, "Eval")
-	}
-	if len(missingCols) > 0 {
-		return fmt.Errorf("PRG blast file missing required columns: %s", strings.Join(missingCols, ", ")), nil
-	}
-
-	// ----------------------------------------- Read PRG rows ---------------------------------------------------- //
-
-	type prgEntry struct {
-		percIdent    string
-		qlenMatchLen string
-		eval         string
-	}
-
-	prgMap := make(map[string]prgEntry)
-
-	for scanner.Scan() {
-		fields := strings.Split(scanner.Text(), "\t")
-
-		if qseqIdx >= len(fields) || lengthIdx >= len(fields) || qlenIdx >= len(fields) {
-			continue
-		}
-
-		qseqID := fields[qseqIdx]
-		qlenMatchLen := fields[lengthIdx] + "/" + fields[qlenIdx]
-
-		prgMap[qseqID] = prgEntry{
-			percIdent:    fields[percIdentIdx],
-			qlenMatchLen: qlenMatchLen,
-			eval:         fields[evalIdx],
-		}
-	}
-
-	fmt.Printf("Loaded %d PRG entries\n-------------------------------------------------\n\n", len(prgMap))
-
 	//============================================== Adding Desc and PRGs =========================================== //
 
 	var prgTsvFiles []string
 
 	for _, snpEffTsvFile := range snpEffTsvFiles {
-
-		// -------------------------------------------- Input detection ------------------------------------------- //
-
-		//err, snpEffTsvFile, outputFileName := inputDetection(variantFile, bsaseq)
-		//if err != nil {
-		//	return err, []string{}
-		//}
-
-		outputFileName := strings.TrimSuffix(strings.TrimSuffix(snpEffTsvFile, ".tsv"), ".txt") + "_SUPER_VCF.tsv"
-		snpEffTsv, err := os.Open(snpEffTsvFile)
-		if err != nil {
-			return fmt.Errorf("failed to open %s: %w", snpEffTsvFile, err), nil
-		}
-		defer snpEffTsv.Close()
-
-		// ----------------------------------------- Check variant file header ------------------------------------ //
-
-		innerScanner := bufio.NewScanner(snpEffTsv)
-		innerScanner.Buffer(buf, 10*1024*1024)
-
-		if !innerScanner.Scan() {
-			return fmt.Errorf("file %s is empty", snpEffTsvFile), nil
-		}
-
-		headerLine := innerScanner.Text()
-		headers := strings.Split(headerLine, "\t")
-
-		geneIdx := -1
-		transIdx := -1
-
-		for i, h := range headers {
-			if h == "SNPEFF_GENE_NAME" {
-				geneIdx = i
-			}
-			if h == "SNPEFF_TRANSCRIPT_ID" {
-				transIdx = i
-			}
-		}
-
-		if geneIdx == -1 && transIdx == -1 {
-			return fmt.Errorf("neither SNPEFF_GENE_NAME nor SNPEFF_TRANSCRIPT_ID found in %s", snpEffTsvFile), nil
-		}
-
-		// ----------------------------- Read all rows and collect gene/transcript sets ---------------------------- //
-
-		fmt.Println("Comparing gene/transcript names in variant file against PRG file ...")
-
-		var allRows [][]string
-		genesInVariants := make(map[string]struct{})
-		transInVariants := make(map[string]struct{})
-
-		readBar := utils.NewBar(-1, "reading rows", progressbar.OptionThrottle(65*time.Millisecond))
-		for innerScanner.Scan() {
-			fields := strings.Split(innerScanner.Text(), "\t")
-			allRows = append(allRows, fields)
-
-			if geneIdx >= 0 && geneIdx < len(fields) {
-				genesInVariants[fields[geneIdx]] = struct{}{}
-			}
-			if transIdx >= 0 && transIdx < len(fields) {
-				transInVariants[fields[transIdx]] = struct{}{}
-			}
-			readBar.Add(1)
-		}
-		readBar.Finish()
-
-		// ----------------------------- Check overlap and decide lookup column ------------------------------------ //
-
-		prgGeneOverlap := 0
-		descGeneOverlap := 0
-		for g := range genesInVariants {
-			if _, ok := prgMap[g]; ok {
-				prgGeneOverlap++
-			}
-
-			if _, ok := geneDesc[g]; ok {
-				descGeneOverlap++
-			}
-		}
-
-		prgTransOverlap := 0
-		descTransOverlap := 0
-		for t := range transInVariants {
-			if _, ok := prgMap[t]; ok {
-				prgTransOverlap++
-			}
-
-			if _, ok := geneDesc[t]; ok {
-				descTransOverlap++
-			}
-		}
-
-		var prgIdx int
-		switch {
-		case prgGeneOverlap > 0:
-			fmt.Println("PRG file uses GENE NAMES ... using SNPEFF_GENE_NAME ...")
-			prgIdx = geneIdx
-		case prgTransOverlap > 0:
-			fmt.Println("PRG file uses TRANSCRIPT IDs ... using SNPEFF_TRANSCRIPT_ID ...")
-			prgIdx = transIdx
-		default:
-			fmt.Println("YOUR PRG FILE GENES ARE IN A DIFFERENT FORMAT TO THE FORMAT OF YOUR VCF GENES ...")
-			fmt.Println("Re format your PRG FILE gene names to match those in GATK VCF file ...")
-			return fmt.Errorf("no overlap between variant gene/transcript IDs and PRG QseqID"), nil
-		}
-
-		descIdx := -1 // -1: no description file, every row gets NA
-		switch {
-		case geneDesc == nil:
-		case descGeneOverlap > 0:
-			fmt.Println("Description file uses GENE NAMES ... using SNPEFF_GENE_NAME ...")
-			descIdx = geneIdx
-		case descTransOverlap > 0:
-			fmt.Println("Description file uses TRANSCRIPT IDs ... using SNPEFF_TRANSCRIPT_ID ...")
-			descIdx = transIdx
-		default:
-			fmt.Println("YOUR Description FILE GENES ARE IN A DIFFERENT FORMAT TO THE FORMAT OF YOUR VCF GENES ...")
-			fmt.Println("Re format your Description FILE gene names to match those in GATK VCF file ...")
-			return fmt.Errorf("no overlap between variant gene/transcript IDs and description file IDs"), nil
-		}
-		// ----------------------------------------------- Write output ------------------------------------------- //
-
-		out, err := os.Create(outputFileName)
+		outputFileName, err := annotateSuperVcfFile(snpEffTsvFile, geneDesc, prgMap)
 		if err != nil {
 			return err, nil
 		}
-		defer out.Close()
-
-		writer := bufio.NewWriter(out)
-
-		writer.WriteString(headerLine + "\tPercIdent\tQLEN/MATCH_LEN\tEval\tDescription\n")
-
-		fmt.Printf("\nWriting output to %s\n\n", outputFileName)
-
-		writeBar := utils.NewBar(int64(len(allRows)), "writing output", progressbar.OptionThrottle(65*time.Millisecond))
-		for _, fields := range allRows {
-			percIdent := "0"
-			qlenMatchLen := "0"
-			eval := "0"
-			description := "NA"
-
-			if prgIdx >= 0 && prgIdx < len(fields) {
-				if entry, ok := prgMap[fields[prgIdx]]; ok {
-					percIdent = entry.percIdent
-					qlenMatchLen = entry.qlenMatchLen
-					eval = entry.eval
-				}
-			}
-
-			if descIdx >= 0 && descIdx < len(fields) {
-				if d, ok := geneDesc[fields[descIdx]]; ok {
-					description = d
-				}
-
-			}
-
-			fields = append(fields, percIdent, qlenMatchLen, eval, description)
-			writer.WriteString(strings.Join(fields, "\t") + "\n")
-			writeBar.Add(1)
-		}
-		writeBar.Finish()
-
-		writer.Flush()
-
 		prgTsvFiles = append(prgTsvFiles, outputFileName)
-
 		fmt.Printf("\nCreated: %s\n", outputFileName)
 	}
 
 	return nil, prgTsvFiles
+}
+
+func annotateSuperVcfFile(snpEffTsvFile string, geneDesc map[string]string, prgMap map[string]prgEntry) (string, error) {
+	outputFileName := strings.TrimSuffix(strings.TrimSuffix(snpEffTsvFile, ".tsv"), ".txt") + "_SUPER_VCF.tsv"
+	snpEffTsv, err := os.Open(snpEffTsvFile)
+	if err != nil {
+		return "", fmt.Errorf("failed to open %s: %w", snpEffTsvFile, err)
+	}
+	defer snpEffTsv.Close()
+
+	// ----------------------------------------- Check variant file header ------------------------------------ //
+
+	innerScanner := bufio.NewScanner(snpEffTsv)
+	innerScanner.Buffer(make([]byte, 0, initialTSVBufBytes), maxTSVLineBytes)
+
+	if !innerScanner.Scan() {
+		if err := innerScanner.Err(); err != nil {
+			return "", fmt.Errorf("reading %s: %w", snpEffTsvFile, err)
+		}
+		return "", fmt.Errorf("file %s is empty", snpEffTsvFile)
+	}
+
+	headerLine := innerScanner.Text()
+	headers := strings.Split(headerLine, "\t")
+
+	geneIdx := -1
+	transIdx := -1
+
+	for i, h := range headers {
+		if h == "SNPEFF_GENE_NAME" {
+			geneIdx = i
+		}
+		if h == "SNPEFF_TRANSCRIPT_ID" {
+			transIdx = i
+		}
+	}
+
+	if geneIdx == -1 && transIdx == -1 {
+		return "", fmt.Errorf("neither SNPEFF_GENE_NAME nor SNPEFF_TRANSCRIPT_ID found in %s", snpEffTsvFile)
+	}
+
+	// ----------------------------- Read all rows and collect gene/transcript sets ---------------------------- //
+
+	fmt.Println("Comparing gene/transcript names in variant file against sidecar files ...")
+
+	var allRows [][]string
+	genesInVariants := make(map[string]struct{})
+	transInVariants := make(map[string]struct{})
+
+	readBar := utils.NewBar(-1, "reading rows", progressbar.OptionThrottle(65*time.Millisecond))
+	for innerScanner.Scan() {
+		fields := strings.Split(innerScanner.Text(), "\t")
+		allRows = append(allRows, fields)
+
+		if geneIdx >= 0 && geneIdx < len(fields) {
+			genesInVariants[fields[geneIdx]] = struct{}{}
+		}
+		if transIdx >= 0 && transIdx < len(fields) {
+			transInVariants[fields[transIdx]] = struct{}{}
+		}
+		_ = readBar.Add(1)
+	}
+	if err := innerScanner.Err(); err != nil {
+		return "", fmt.Errorf("reading %s: %w", snpEffTsvFile, err)
+	}
+	_ = readBar.Finish()
+
+	// ----------------------------- Check overlap and decide lookup column ------------------------------------ //
+
+	prgGeneOverlap := 0
+	descGeneOverlap := 0
+	for g := range genesInVariants {
+		if prgMap != nil {
+			if _, ok := prgMap[g]; ok {
+				prgGeneOverlap++
+			}
+		}
+		if geneDesc != nil {
+			if _, ok := geneDesc[g]; ok {
+				descGeneOverlap++
+			}
+		}
+	}
+
+	prgTransOverlap := 0
+	descTransOverlap := 0
+	for t := range transInVariants {
+		if prgMap != nil {
+			if _, ok := prgMap[t]; ok {
+				prgTransOverlap++
+			}
+		}
+		if geneDesc != nil {
+			if _, ok := geneDesc[t]; ok {
+				descTransOverlap++
+			}
+		}
+	}
+
+	prgIdx := -1 // -1: no PRG file, every row gets default values
+	switch {
+	case prgMap == nil:
+	case prgGeneOverlap > 0:
+		fmt.Println("PRG file uses GENE NAMES ... using SNPEFF_GENE_NAME ...")
+		prgIdx = geneIdx
+	case prgTransOverlap > 0:
+		fmt.Println("PRG file uses TRANSCRIPT IDs ... using SNPEFF_TRANSCRIPT_ID ...")
+		prgIdx = transIdx
+	default:
+		fmt.Println("YOUR PRG FILE GENES ARE IN A DIFFERENT FORMAT TO THE FORMAT OF YOUR VCF GENES ...")
+		fmt.Println("Re format your PRG FILE gene names to match those in GATK VCF file ...")
+		return "", fmt.Errorf("no overlap between variant gene/transcript IDs and PRG QseqID")
+	}
+
+	descIdx := -1 // -1: no description file, every row gets NA
+	switch {
+	case geneDesc == nil:
+	case descGeneOverlap > 0:
+		fmt.Println("Description file uses GENE NAMES ... using SNPEFF_GENE_NAME ...")
+		descIdx = geneIdx
+	case descTransOverlap > 0:
+		fmt.Println("Description file uses TRANSCRIPT IDs ... using SNPEFF_TRANSCRIPT_ID ...")
+		descIdx = transIdx
+	default:
+		fmt.Println("YOUR Description FILE GENES ARE IN A DIFFERENT FORMAT TO THE FORMAT OF YOUR VCF GENES ...")
+		fmt.Println("Re format your Description FILE gene names to match those in GATK VCF file ...")
+		return "", fmt.Errorf("no overlap between variant gene/transcript IDs and description file IDs")
+	}
+
+	// ----------------------------------------------- Write output ------------------------------------------- //
+
+	out, err := os.Create(outputFileName)
+	if err != nil {
+		return "", err
+	}
+	closed := false
+	defer func() {
+		if !closed {
+			out.Close()
+		}
+	}()
+
+	writer := bufio.NewWriter(out)
+
+	if _, err := writer.WriteString(headerLine + "\tPercIdent\tQLEN/MATCH_LEN\tEval\tDescription\n"); err != nil {
+		return "", fmt.Errorf("writing header to %s: %w", outputFileName, err)
+	}
+
+	fmt.Printf("\nWriting output to %s\n\n", outputFileName)
+
+	writeBar := utils.NewBar(int64(len(allRows)), "writing output", progressbar.OptionThrottle(65*time.Millisecond))
+	for _, fields := range allRows {
+		percIdent := "0"
+		qlenMatchLen := "0"
+		eval := "0"
+		description := "NA"
+
+		if prgIdx >= 0 && prgIdx < len(fields) {
+			if entry, ok := prgMap[fields[prgIdx]]; ok {
+				percIdent = entry.percIdent
+				qlenMatchLen = entry.qlenMatchLen
+				eval = entry.eval
+			}
+		}
+
+		if descIdx >= 0 && descIdx < len(fields) {
+			if d, ok := geneDesc[fields[descIdx]]; ok {
+				description = d
+			}
+		}
+
+		fields = append(fields, percIdent, qlenMatchLen, eval, description)
+		if _, err := writer.WriteString(strings.Join(fields, "\t") + "\n"); err != nil {
+			return "", fmt.Errorf("writing to %s: %w", outputFileName, err)
+		}
+		_ = writeBar.Add(1)
+	}
+	_ = writeBar.Finish()
+
+	if err := writer.Flush(); err != nil {
+		return "", fmt.Errorf("flushing %s: %w", outputFileName, err)
+	}
+	closed = true
+	if err := out.Close(); err != nil {
+		return "", fmt.Errorf("closing %s: %w", outputFileName, err)
+	}
+
+	return outputFileName, nil
 }
