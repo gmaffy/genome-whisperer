@@ -79,6 +79,7 @@ func TestScanSyntheticEstate(t *testing.T) {
 	writeFile(filepath.Join(mergedDir, "PEPPER.chr1.joint.vcf.gz.tbi"), "joint_tbi")
 	writeFile(filepath.Join(mergedDir, "PEPPER.all.hard_filtered.vcf.gz"), "hard_filtered")
 	writeFile(filepath.Join(mergedDir, "PEPPER.all.hard_filtered.vcf.gz.tbi"), "hard_filtered_tbi")
+	writeFile(filepath.Join(mergedDir, "PEPPER.all.lowqual.vcf.gz"), "lowqual_rejected")
 
 	// 3. Run Scan
 	reportPath := filepath.Join(tempDir, "output_report.ndjson")
@@ -142,6 +143,22 @@ func TestScanSyntheticEstate(t *testing.T) {
 	}
 	if counts[KindJointSet] != 1 {
 		t.Errorf("expected 1 joint_set row, got %d", counts[KindJointSet])
+	}
+	// Verify .all.lowqual.vcf.gz is recognized and does not count as an unknown OtherFile.
+	if _, err := f.Seek(0, 0); err != nil {
+		t.Fatal(err)
+	}
+	sc2 := bufio.NewScanner(f)
+	for sc2.Scan() {
+		var js JointSet
+		if err := json.Unmarshal(sc2.Bytes(), &js); err == nil && js.Kind == KindJointSet {
+			if !js.HasHardFiltered || !js.HasHardFilteredIndex {
+				t.Errorf("expected HasHardFiltered and HasHardFilteredIndex true, got %+v", js)
+			}
+			if js.OtherFileCount != 0 {
+				t.Errorf("expected OtherFileCount = 0 with .all.lowqual.vcf.gz present, got %d", js.OtherFileCount)
+			}
+		}
 	}
 	// Nonconformance rows: PEPPER_NAMES.xlsx, notes.txt, legacy gvcfs
 	if counts[KindNonconformance] < 3 {

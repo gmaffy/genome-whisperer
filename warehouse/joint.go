@@ -87,6 +87,9 @@ func inspectJointDir(l dirListing, volume, crop, reference, tag, caller, merger,
 			set.JointBytes += f.Bytes
 			_, _, set.HasHardFilteredIndex = variantIndexFor(byName, name)
 			continue
+		case strings.HasSuffix(name, ".all"+SuffixLowQual):
+			set.JointBytes += f.Bytes
+			continue
 		case strings.HasSuffix(name, ".all"+SuffixVcf):
 			set.HasAllVcf = true
 			set.JointBytes += f.Bytes

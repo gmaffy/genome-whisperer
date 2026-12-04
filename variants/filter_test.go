@@ -1,6 +1,9 @@
 package variants
 
 import (
+	"bufio"
+	"compress/gzip"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -8,7 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/brentp/vcfgo"
+	"github.com/biogo/hts/bgzf"
+	"github.com/biogo/hts/bgzf/index"
+	"github.com/biogo/hts/tabix"
 	"github.com/gmaffy/genome-whisperer/utils"
 )
 
@@ -22,115 +27,134 @@ func gatkDefaults() utils.HardFilterConfig {
 	}
 }
 
-// readVariants parses records through vcfgo so the tests exercise the same typing
-// path as production rather than hand-built Info maps. parseSamples mirrors
-// FilterVcf's lazySamples choice.
-func readVariants(t *testing.T, parseSamples bool, samples []string, records ...string) []*vcfgo.Variant {
-	t.Helper()
-	path := writeVCF(t, filepath.Join(t.TempDir(), "in.vcf"), samples, records...)
+const goodInfo = "QD=20;FS=1.0;SOR=0.5;MQ=60;MQRankSum=0.0;ReadPosRankSum=0.0"
 
+// readVCFRecords reads all non-header data lines from a plain or gzip/BGZF VCF.
+func readVCFRecords(t *testing.T, path string) []string {
+	t.Helper()
 	in, cleanup, err := openVCF(path)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("open %s: %v", path, err)
 	}
 	defer cleanup()
 
-	rdr, err := vcfgo.NewReader(in, !parseSamples)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var out []*vcfgo.Variant
-	for {
-		v := rdr.Read()
-		if v == nil {
-			break
+	var lines []string
+	sc := bufio.NewScanner(in)
+	sc.Buffer(make([]byte, 0, 64*1024), 10*1024*1024)
+	for sc.Scan() {
+		line := sc.Text()
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
 		}
-		out = append(out, v)
+		lines = append(lines, line)
 	}
-	if err := rdr.Error(); err != nil {
-		t.Fatalf("parsing test VCF: %v", err)
+	if err := sc.Err(); err != nil {
+		t.Fatalf("scan %s: %v", path, err)
 	}
-	if len(out) != len(records) {
-		t.Fatalf("parsed %d variants, expected %d", len(out), len(records))
-	}
-	return out
-}
-
-const goodInfo = "QD=20;FS=1.0;SOR=0.5;MQ=60;MQRankSum=0.0;ReadPosRankSum=0.0"
-
-// ---------------------------------------------------------------------------
-// classifyVariant
-// ---------------------------------------------------------------------------
-
-func TestClassifyVariant(t *testing.T) {
-	vs := readVariants(t, false, []string{"S1"},
-		"A01\t100\t.\tA\tG\t500\t.\t"+goodInfo+"\tGT:GQ\t0/1:60",   // SNP
-		"A01\t200\t.\tAT\tA\t500\t.\t"+goodInfo+"\tGT:GQ\t0/1:60",  // deletion
-		"A01\t300\t.\tA\tATG\t500\t.\t"+goodInfo+"\tGT:GQ\t0/1:60", // insertion
-		"A01\t400\t.\tAT\tGC\t500\t.\t"+goodInfo+"\tGT:GQ\t0/1:60", // MNP
-	)
-
-	for i, want := range []struct{ snp, indel, mnp bool }{
-		{true, false, false},
-		{false, true, false},
-		{false, true, false},
-		{false, false, true},
-	} {
-		snp, indel, mnp := classifyVariant(vs[i])
-		if snp != want.snp || indel != want.indel || mnp != want.mnp {
-			t.Errorf("variant %d: got snp=%v indel=%v mnp=%v, want %+v", i, snp, indel, mnp, want)
-		}
-	}
+	return lines
 }
 
 // ---------------------------------------------------------------------------
-// GATK profile
+// classifyAlts
 // ---------------------------------------------------------------------------
 
-func TestPassesHardFilterGATKProfile(t *testing.T) {
-	cfg := gatkDefaults()
-
+func TestClassifyAlts(t *testing.T) {
 	cases := []struct {
-		name string
-		info string
-		qual string
-		want bool
+		name              string
+		ref               string
+		alts              []string
+		snp, indel, mnp   bool
 	}{
-		{"all annotations good", goodInfo, "500", true},
-		{"QUAL below minimum", goodInfo, "10", false},
-		{"QD below minimum", "QD=1.0;FS=1.0;SOR=0.5;MQ=60", "500", false},
-		{"FS above maximum", "QD=20;FS=99;SOR=0.5;MQ=60", "500", false},
-		{"SOR above maximum", "QD=20;FS=1.0;SOR=9.9;MQ=60", "500", false},
-		{"MQ below minimum", "QD=20;FS=1.0;SOR=0.5;MQ=10", "500", false},
-		{"MQRankSum below minimum", "QD=20;FS=1.0;SOR=0.5;MQ=60;MQRankSum=-20.0", "500", false},
-		{"ReadPosRankSum below minimum", "QD=20;FS=1.0;SOR=0.5;MQ=60;ReadPosRankSum=-30.0", "500", false},
-		// Each threshold is guarded by a presence check, so a missing annotation is
-		// not a failure. That is deliberate for GATK output but is exactly why the
-		// GATK profile is useless on DeepVariant output, which has none of them.
-		{"no annotations at all", ".", "500", true},
+		{"SNP", "A", []string{"G"}, true, false, false},
+		{"deletion", "AT", []string{"A"}, false, true, false},
+		{"insertion", "A", []string{"ATG"}, false, true, false},
+		{"MNP", "AT", []string{"GC"}, false, false, true},
+		{"SNP with spanning deletion *", "A", []string{"G", "*"}, true, false, false},
+		{"indel with spanning deletion *", "AT", []string{"A", "*"}, false, true, false},
+		{"symbolic SV", "A", []string{"<DEL>"}, false, false, false},
 	}
 
 	for _, c := range cases {
-		v := readVariants(t, false, []string{"S1"},
-			"A01\t100\t.\tA\tG\t"+c.qual+"\t.\t"+c.info+"\tGT:GQ\t0/1:60")[0]
-		if got := PassesHardFilter(v, cfg); got != c.want {
-			t.Errorf("%s: PassesHardFilter = %v, want %v", c.name, got, c.want)
+		var altBytes [][]byte
+		for _, a := range c.alts {
+			altBytes = append(altBytes, []byte(a))
+		}
+		snp, indel, mnp := classifyAlts([]byte(c.ref), altBytes)
+		if snp != c.snp || indel != c.indel || mnp != c.mnp {
+			t.Errorf("%s: got snp=%v indel=%v mnp=%v, want %v/%v/%v", c.name, snp, indel, mnp, c.snp, c.indel, c.mnp)
 		}
 	}
 }
 
-// A zero-valued HardFilterConfig sets every maximum to 0, so any variant with
-// FS or SOR above zero is discarded. bsaseq passed exactly that with filtering
-// enabled, which gutted its VCF.
-func TestZeroHardFilterConfigDiscardsAlmostEverything(t *testing.T) {
-	v := readVariants(t, false, []string{"S1"},
-		"A01\t100\t.\tA\tG\t500\t.\t"+goodInfo+"\tGT:GQ\t0/1:60")[0]
+// ---------------------------------------------------------------------------
+// GATK profile (strict + light + FILTER + missing/NaN)
+// ---------------------------------------------------------------------------
 
-	if PassesHardFilter(v, utils.HardFilterConfig{}) {
-		t.Error("a zero config should reject a variant with SOR>0 and FS>0; " +
-			"if this passes, the bsaseq default no longer matters")
+func TestFastFilterGATKProfile(t *testing.T) {
+	cfg := gatkDefaults()
+
+	cases := []struct {
+		name   string
+		ref    string
+		alt    string
+		qual   string
+		filter string
+		info   string
+		light  bool
+		want   bool
+	}{
+		{"all annotations good", "A", "G", "500", "PASS", goodInfo, false, true},
+		{"FILTER dot passes", "A", "G", "500", ".", goodInfo, false, true},
+		{"FILTER LowQual fails", "A", "G", "500", "LowQual", goodInfo, false, false},
+		{"FILTER RefCall fails", "A", "G", "500", "RefCall", goodInfo, false, false},
+		{"QUAL below minimum", "A", "G", "10", "PASS", goodInfo, false, false},
+		{"missing QUAL dot passes", "A", "G", ".", "PASS", goodInfo, false, true},
+		{"QD below minimum", "A", "G", "500", "PASS", "QD=1.0;FS=1.0;SOR=0.5;MQ=60", false, false},
+		{"FS above maximum", "A", "G", "500", "PASS", "QD=20;FS=99;SOR=0.5;MQ=60", false, false},
+		{"SOR above maximum", "A", "G", "500", "PASS", "QD=20;FS=1.0;SOR=9.9;MQ=60", false, false},
+		{"MQ below minimum", "A", "G", "500", "PASS", "QD=20;FS=1.0;SOR=0.5;MQ=10", false, false},
+		{"MQRankSum below minimum (strict)", "A", "G", "500", "PASS", "QD=20;FS=1.0;SOR=0.5;MQ=60;MQRankSum=-20.0", false, false},
+		{"ReadPosRankSum below minimum (strict)", "A", "G", "500", "PASS", "QD=20;FS=1.0;SOR=0.5;MQ=60;ReadPosRankSum=-30.0", false, false},
+		// Light mode: drops rank-sums, keeps QUAL/QD/MQ/FS/SOR (fixing legacy zero-FS/SOR bug).
+		{"MQRankSum ignored in light mode", "A", "G", "500", "PASS", "QD=20;FS=1.0;SOR=0.5;MQ=60;MQRankSum=-20.0", true, true},
+		{"ReadPosRankSum ignored in light mode", "A", "G", "500", "PASS", "QD=20;FS=1.0;SOR=0.5;MQ=60;ReadPosRankSum=-30.0", true, true},
+		{"normal FS/SOR kept in light mode", "A", "G", "500", "PASS", goodInfo, true, true},
+		{"high FS still fails in light mode", "A", "G", "500", "PASS", "QD=20;FS=61.0;SOR=0.5;MQ=60", true, false},
+		// GATK VariantFiltration semantics: missing / "." / NaN annotations pass.
+		{"no annotations at all", "A", "G", "500", ".", ".", false, true},
+		{"dot and NaN annotations pass", "A", "G", "500", ".", "QD=.;FS=NaN;MQ=nan", false, true},
+		// Indel thresholds.
+		{"indel FS 100 passes", "AT", "A", "500", "PASS", "QD=20;FS=100;SOR=5;ReadPosRankSum=-10", false, true},
+		{"indel FS 201 fails", "AT", "A", "500", "PASS", "QD=20;FS=201;SOR=5", false, false},
+		{"indel SOR 11 fails", "AT", "A", "500", "PASS", "QD=20;FS=10;SOR=11", false, false},
+		{"indel ignores MQ", "AT", "A", "500", "PASS", "QD=20;FS=10;SOR=1;MQ=5", false, true},
+		{"indel ReadPosRankSum -25 fails strict", "AT", "A", "500", "PASS", "QD=20;FS=10;SOR=1;ReadPosRankSum=-25", false, false},
+		{"indel ReadPosRankSum -25 passes light", "AT", "A", "500", "PASS", "QD=20;FS=10;SOR=1;ReadPosRankSum=-25", true, true},
+		// Structural variants kept when FILTER passes.
+		{"symbolic SV kept", "A", "<DEL>", "10", "PASS", ".", false, true},
 	}
-	if !PassesHardFilter(v, gatkDefaults()) {
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			cCfg := cfg
+			cCfg.LightFilter = c.light
+			si := parseSiteInfo([]byte(c.info))
+			qual, hasQual := parseFloatField([]byte(c.qual))
+			snp, indel, mnp := classifyAlts([]byte(c.ref), [][]byte{[]byte(c.alt)})
+			got := evalGATK([]byte(c.filter), qual, hasQual, &si, snp, indel, mnp, cCfg) == dropNone
+			if got != c.want {
+				t.Errorf("%s: passed=%v, want %v", c.name, got, c.want)
+			}
+		})
+	}
+}
+
+func TestZeroHardFilterConfigDiscardsAlmostEverything(t *testing.T) {
+	si := parseSiteInfo([]byte(goodInfo))
+	if evalGATK([]byte("PASS"), 500, true, &si, true, false, false, utils.HardFilterConfig{}) == dropNone {
+		t.Error("a zero config should reject a variant with SOR>0 and FS>0")
+	}
+	if evalGATK([]byte("PASS"), 500, true, &si, true, false, false, gatkDefaults()) != dropNone {
 		t.Error("the same variant must pass with real defaults")
 	}
 }
@@ -139,29 +163,38 @@ func TestZeroHardFilterConfigDiscardsAlmostEverything(t *testing.T) {
 // DeepVariant profile
 // ---------------------------------------------------------------------------
 
-func TestPassesDeepVariantQualAndGQ(t *testing.T) {
-	cfg := gatkDefaults() // supplies SNP_QUAL_Min / INDEL_QUAL_Min
+func TestFastFilterDeepVariantProfile(t *testing.T) {
+	cfg := gatkDefaults()
 
 	cases := []struct {
-		name    string
-		record  string
-		minGQ   int
-		want    bool
-		comment string
+		name   string
+		record string
+		minGQ  int
+		want   bool
 	}{
 		{
 			name:   "QUAL ok and one sample confident",
-			record: "A01\t100\t.\tA\tG\t500\t.\t.\tGT:GQ\t0/1:60\t0/0:5",
+			record: "A01\t100\t.\tA\tG\t500\tPASS\t.\tGT:GQ\t0/1:60\t0/0:5",
 			minGQ:  20, want: true,
 		},
 		{
+			name:   "second sample confident (short-circuit)",
+			record: "A01\t100\t.\tA\tG\t500\tPASS\t.\tGT:DP:GQ\t0/1:30:5\t0/1:40:25",
+			minGQ:  20, want: true,
+		},
+		{
+			name:   "FILTER RefCall fails even with high QUAL and GQ",
+			record: "A01\t100\t.\tA\tG\t500\tRefCall\t.\tGT:GQ\t0/1:60\t0/1:60",
+			minGQ:  20, want: false,
+		},
+		{
 			name:   "QUAL below minimum",
-			record: "A01\t100\t.\tA\tG\t5\t.\t.\tGT:GQ\t0/1:60\t0/1:60",
+			record: "A01\t100\t.\tA\tG\t5\tPASS\t.\tGT:GQ\t0/1:60\t0/1:60",
 			minGQ:  20, want: false,
 		},
 		{
 			name:   "no sample reaches minGQ",
-			record: "A01\t100\t.\tA\tG\t500\t.\t.\tGT:GQ\t0/1:5\t0/0:9",
+			record: "A01\t100\t.\tA\tG\t500\tPASS\t.\tGT:GQ\t0/1:5\t0/0:9",
 			minGQ:  20, want: false,
 		},
 		{
@@ -170,76 +203,59 @@ func TestPassesDeepVariantQualAndGQ(t *testing.T) {
 			minGQ:  20, want: true,
 		},
 		{
-			name:   "indel uses the indel QUAL threshold",
-			record: "A01\t100\t.\tAT\tA\t20\t.\t.\tGT:GQ\t0/1:60\t0/0:60",
+			name:   "indel uses indel QUAL threshold",
+			record: "A01\t100\t.\tAT\tA\t20\tPASS\t.\tGT:GQ\t0/1:60\t0/0:60",
+			minGQ:  20, want: false,
+		},
+		{
+			name:   "sites-only record above QUAL kept",
+			record: "A01\t100\t.\tA\tG\t500\tPASS\t.",
+			minGQ:  20, want: true,
+		},
+		{
+			name:   "sites-only record below QUAL dropped",
+			record: "A01\t100\t.\tA\tG\t5\tPASS\t.",
 			minGQ:  20, want: false,
 		},
 	}
 
+	cols := make([][]byte, 9)
 	for _, c := range cases {
-		v := readVariants(t, true, []string{"S1", "S2"}, c.record)[0]
-		if got := passesDeepVariant(v, cfg, c.minGQ); got != c.want {
-			t.Errorf("%s: passesDeepVariant = %v, want %v", c.name, got, c.want)
-		}
+		t.Run(c.name, func(t *testing.T) {
+			hasFmt, samples, ok := splitFixedCols([]byte(c.record), cols)
+			if !ok {
+				t.Fatalf("bad test record: %s", c.record)
+			}
+			var fmtCol []byte
+			if hasFmt {
+				fmtCol = cols[8]
+			}
+			qual, hasQual := parseFloatField(cols[5])
+			snp, indel, mnp := classifyAlts(cols[3], [][]byte{cols[4]})
+			got := evalDeepVariant(cols[6], qual, hasQual, snp, indel, mnp, fmtCol, samples, cfg, c.minGQ) == dropNone
+			if got != c.want {
+				t.Errorf("%s: got %v, want %v", c.name, got, c.want)
+			}
+		})
 	}
-}
-
-// The GATK annotations DeepVariant never emits must not cause a rejection: the
-// DeepVariant profile judges QUAL and GQ only.
-func TestPassesDeepVariantIgnoresMissingGATKAnnotations(t *testing.T) {
-	v := readVariants(t, true, []string{"S1"},
-		"A01\t100\t.\tA\tG\t500\t.\t.\tGT:GQ\t0/1:60")[0]
-
-	if !passesDeepVariant(v, gatkDefaults(), 20) {
-		t.Error("a DeepVariant record with no QD/FS/SOR/MQ should still pass on QUAL+GQ")
-	}
-}
-
-// A sites-only VCF has no genotypes to judge, so QUAL is all there is.
-func TestPassesDeepVariantSitesOnly(t *testing.T) {
-	v := readVariants(t, true, nil, "A01\t100\t.\tA\tG\t500\t.\t.")[0]
-	if !passesDeepVariant(v, gatkDefaults(), 20) {
-		t.Error("sites-only record above the QUAL threshold should be kept")
-	}
-
-	low := readVariants(t, true, nil, "A01\t100\t.\tA\tG\t5\t.\t.")[0]
-	if passesDeepVariant(low, gatkDefaults(), 20) {
-		t.Error("sites-only record below the QUAL threshold should be dropped")
-	}
-}
-
-// This is the bug that writing these tests exposed. FilterVcf called
-// vcfgo.NewReader(in, true), i.e. lazySamples, so Variant.Samples was empty and
-// passesDeepVariant took its len(v.Samples)==0 branch and returned true for every
-// record: the GQ filter never ran. The reader must parse samples for this profile.
-func TestDeepVariantProfileNeedsParsedSamples(t *testing.T) {
-	record := "A01\t100\t.\tA\tG\t500\t.\t.\tGT:GQ\t0/1:5\t0/0:9" // both below minGQ
-
-	withSamples := readVariants(t, true, []string{"S1", "S2"}, record)[0]
-	if len(withSamples.Samples) == 0 {
-		t.Fatal("expected parsed samples when lazySamples is false")
-	}
-	if passesDeepVariant(withSamples, gatkDefaults(), 20) {
-		t.Error("with samples parsed, a record where no sample reaches minGQ must be dropped")
-	}
-
-	lazy := readVariants(t, false, []string{"S1", "S2"}, record)[0]
-	if len(lazy.Samples) != 0 {
-		t.Skip("this vcfgo build populates Samples even when lazy; the guard below is moot")
-	}
-	if !passesDeepVariant(lazy, gatkDefaults(), 20) {
-		t.Fatal("unexpected: lazy variant was filtered")
-	}
-	t.Log("confirmed: with lazySamples the GQ check silently passes everything, " +
-		"which is why FilterVcf now parses samples for the DeepVariant profile")
 }
 
 // ---------------------------------------------------------------------------
-// Reuse of an existing filtered VCF
+// Header parser escaped quotes
 // ---------------------------------------------------------------------------
 
-// writeStampedVCF writes a VCF carrying a GenomeWhispererHardFilter header line,
-// the shape FilterVcf leaves behind.
+func TestParseFieldDefEscapedQuotes(t *testing.T) {
+	body := `ID=QD,Description="Quality \"by, depth\"",Number=1,Type=Float>`
+	id, def, ok := parseFieldDef(body)
+	if !ok || id != "QD" || def.Number != "1" || def.Type != "Float" {
+		t.Fatalf("parseFieldDef failed on escaped quotes: id=%q def=%+v ok=%v", id, def, ok)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Reuse of an existing filtered VCF & stamp
+// ---------------------------------------------------------------------------
+
 func writeStampedVCF(t *testing.T, path, stamp string, samples []string, records ...string) string {
 	t.Helper()
 	writeVCF(t, path, samples, records...)
@@ -289,14 +305,12 @@ func TestStaleFilteredVcf(t *testing.T) {
 	stamp := filterStamp(gatkDefaults(), "gatk", 20)
 	record := "A01\t100\t.\tA\tG\t500\t.\t" + goodInfo + "\tGT\t0/1\t0/0"
 
-	// --skip-verification keeps the check to header reads: the integrity step
-	// shells out to bcftools, which these tests do not depend on.
 	opts := Options{SkipVerification: true}
 
 	cases := []struct {
 		name     string
-		joint    []string // samples in the joint VCF
-		filtered []string // samples in the filtered VCF
+		joint    []string
+		filtered []string
 		stamp    string
 		reuse    bool
 	}{
@@ -335,47 +349,6 @@ func TestStaleFilteredVcf(t *testing.T) {
 	}
 }
 
-// The stamp is only useful if it survives the writer. vcfgo keeps unrecognised
-// ##key=value lines in Header.Extras, and this pins that: append a stamp on the
-// way in, read it back off the file that comes out.
-func TestFilterStampRoundTripsThroughVcfgo(t *testing.T) {
-	dir := t.TempDir()
-	in := writeVCF(t, filepath.Join(dir, "in.vcf"), []string{"S1"},
-		"A01\t100\t.\tA\tG\t500\t.\t"+goodInfo+"\tGT\t0/1")
-
-	r, cleanup, err := openVCF(in)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer cleanup()
-
-	rdr, err := vcfgo.NewReader(r, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	stamp := filterStamp(gatkDefaults(), "gatk", 20)
-	rdr.Header.Extras = append(rdr.Header.Extras, "##"+filterStampKey+"="+stamp)
-
-	out := filepath.Join(dir, "out.vcf")
-	f, err := os.Create(out)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := vcfgo.NewWriter(f, rdr.Header); err != nil {
-		t.Fatal(err)
-	}
-	f.Close()
-
-	got, err := vcfHeaderValue(out, filterStampKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got != stamp {
-		t.Errorf("stamp did not survive the writer:\n got %q\nwant %q", got, stamp)
-	}
-}
-
 func TestVcfHeaderValueMissingKey(t *testing.T) {
 	path := writeVCF(t, filepath.Join(t.TempDir(), "plain.vcf"), []string{"S1"},
 		"A01\t100\t.\tA\tG\t500\t.\t"+goodInfo+"\tGT\t0/1")
@@ -389,58 +362,247 @@ func TestVcfHeaderValueMissingKey(t *testing.T) {
 	}
 }
 
-// End to end: the reuse check and the stamp FilterVcf writes have to agree, and
-// only a run against the real bgzf/tabix output proves they do. Skipped where
-// the tools are absent, since nothing else in this package needs them.
-func TestFilterVcfReusesItsOwnOutput(t *testing.T) {
-	for _, tool := range []string{"bgzip", "tabix", "bcftools"} {
-		if _, err := exec.LookPath(tool); err != nil {
-			t.Skipf("%s is not installed", tool)
-		}
-	}
+// ---------------------------------------------------------------------------
+// End-to-end FilterVcf: passing VCF, rejected lowqual VCF, pure-Go .tbi, reuse
+// ---------------------------------------------------------------------------
 
+func TestFilterVcfWritesPassingRejectedAndTabixAndReuses(t *testing.T) {
 	dir := t.TempDir()
-	plain := writeVCF(t, filepath.Join(dir, "cohort.vcf"), []string{"S1", "S2"},
-		"A01\t100\t.\tA\tG\t500\t.\t"+goodInfo+"\tGT\t0/1\t0/0",
-		"A01\t200\t.\tA\tG\t5\t.\t"+goodInfo+"\tGT\t0/1\t0/0")
-	if out, err := exec.Command("bgzip", "-f", plain).CombinedOutput(); err != nil {
-		t.Fatalf("bgzip: %v\n%s", err, out)
-	}
-	joint := plain + ".gz"
-	if out, err := exec.Command("tabix", "-f", "-p", "vcf", joint).CombinedOutput(); err != nil {
-		t.Fatalf("tabix: %v\n%s", err, out)
-	}
+	in := writeVCF(t, filepath.Join(dir, "cohort.vcf"), []string{"S1", "S2"},
+		"A01\t100\t.\tA\tG\t500\tPASS\t"+goodInfo+"\tGT:GQ\t0/1:60\t0/0:60",            // pass
+		"A01\t200\t.\tA\tG\t5\tPASS\t"+goodInfo+"\tGT:GQ\t0/1:60\t0/0:60",              // fail QUAL
+		"A01\t300\t.\tA\tG\t500\tLowQual\t"+goodInfo+"\tGT:GQ\t0/1:60\t0/0:60",         // fail FILTER
+		"A01\t400\t.\tA\t.\t500\tPASS\t"+goodInfo+"\tGT:GQ\t0/0:60\t0/0:60",            // non-variant skipped
+		"A01\t500\t.\tAT\tA\t500\tPASS\tQD=10;FS=120;SOR=2\tGT:GQ\t0/1:60\t0/0:60",     // pass indel
+	)
 
-	opts := Options{Caller: "gatk", HardFilter: gatkDefaults(), MinGQ: 20}
+	opts := Options{Caller: "gatk", HardFilter: gatkDefaults(), MinGQ: 20, SkipVerification: true}
 
-	first, err := FilterVcf(opts, joint)
+	first, err := FilterVcf(opts, in)
 	if err != nil {
 		t.Fatalf("first run: %v", err)
 	}
-	before := modTime(t, first)
+	wantFiltered := filepath.Join(dir, "cohort.hard_filtered.vcf.gz")
+	wantRejected := filepath.Join(dir, "cohort.lowqual.vcf.gz")
+	if first != wantFiltered {
+		t.Fatalf("output path = %q, want %q", first, wantFiltered)
+	}
 
-	stamp, err := vcfHeaderValue(first, filterStampKey)
+	// Verify passing records.
+	passed := readVCFRecords(t, wantFiltered)
+	if len(passed) != 2 {
+		t.Fatalf("passed = %d records, want 2: %v", len(passed), passed)
+	}
+	// Verify rejected records written to .lowqual.vcf.gz.
+	rejected := readVCFRecords(t, wantRejected)
+	if len(rejected) != 2 {
+		t.Fatalf("rejected = %d records, want 2 (pos 200, 300): %v", len(rejected), rejected)
+	}
+	// Verify stamp round-tripped into the output header.
+	wantStamp := filterStamp(gatkDefaults(), "gatk", 20)
+	gotStamp, err := vcfHeaderValue(wantFiltered, filterStampKey)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stamp == "" {
-		t.Fatal("FilterVcf wrote no stamp, so no later run can reuse its output")
+	if gotStamp != wantStamp {
+		t.Fatalf("stamp mismatch:\n got %q\nwant %q", gotStamp, wantStamp)
+	}
+	// Verify .tbi exists and is readable.
+	if _, err := os.Stat(wantFiltered + ".tbi"); err != nil {
+		t.Fatalf("missing .tbi: %v", err)
 	}
 
-	if _, err := FilterVcf(opts, joint); err != nil {
+	// Reuse check: unchanged settings must not rewrite the file.
+	before := modTime(t, first)
+	if _, err := FilterVcf(opts, in); err != nil {
 		t.Fatalf("second run: %v", err)
 	}
 	if got := modTime(t, first); !got.Equal(before) {
 		t.Error("unchanged settings rewrote the filtered VCF instead of reusing it")
 	}
 
+	// Changed threshold must rebuild.
+	time.Sleep(10 * time.Millisecond)
 	tighter := opts
 	tighter.HardFilter.SNP_QUAL_Min = 1000
-	if _, err := FilterVcf(tighter, joint); err != nil {
+	if _, err := FilterVcf(tighter, in); err != nil {
 		t.Fatalf("third run: %v", err)
 	}
 	if got := modTime(t, first); got.Equal(before) {
 		t.Error("a changed threshold reused the previous filtered VCF")
+	}
+	// With SNP_QUAL_Min=1000, pos 100 (SNP QUAL=500) moves to rejected, leaving only pos 500 (indel).
+	if got := readVCFRecords(t, wantFiltered); len(got) != 1 {
+		t.Fatalf("after tighter SNP_QUAL_Min: passed = %d, want 1", len(got))
+	}
+	if got := readVCFRecords(t, wantRejected); len(got) != 3 {
+		t.Fatalf("after tighter SNP_QUAL_Min: rejected = %d, want 3", len(got))
+	}
+}
+
+func TestFilterVcfDeepVariantEndToEnd(t *testing.T) {
+	dir := t.TempDir()
+	in := writeVCF(t, filepath.Join(dir, "dv.vcf"), []string{"S1", "S2"},
+		"A01\t100\t.\tA\tG\t500\tPASS\t.\tGT:GQ\t0/1:60\t0/0:5", // pass
+		"A01\t200\t.\tA\tG\t500\tPASS\t.\tGT:GQ\t0/1:5\t0/0:9",  // fail GQ
+		"A01\t300\t.\tA\tG\t5\tPASS\t.\tGT:GQ\t0/1:60\t0/1:60",  // fail QUAL
+	)
+	opts := Options{Caller: "deepvariant", HardFilter: gatkDefaults(), MinGQ: 20, SkipVerification: true}
+	out, err := FilterVcf(opts, in)
+	if err != nil {
+		t.Fatalf("DeepVariant FilterVcf: %v", err)
+	}
+	if passed := readVCFRecords(t, out); len(passed) != 1 {
+		t.Fatalf("DeepVariant passed = %d, want 1", len(passed))
+	}
+	if rejected := readVCFRecords(t, filepath.Join(dir, "dv.lowqual.vcf.gz")); len(rejected) != 2 {
+		t.Fatalf("DeepVariant rejected = %d, want 2", len(rejected))
+	}
+}
+
+func TestFilterVcfTabixIndexIsQueryable(t *testing.T) {
+	dir := t.TempDir()
+	inPath := filepath.Join(dir, "many.vcf")
+	var b strings.Builder
+	b.WriteString("##fileformat=VCFv4.2\n")
+	b.WriteString("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n")
+	const n = 20000
+	for _, c := range []string{"chr1", "chr2"} {
+		for i := 1; i <= n; i++ {
+			fmt.Fprintf(&b, "%s\t%d\t.\tA\tT\t60\tPASS\t%s\tGT:GQ\t0/1:60\n", c, i*10, goodInfo)
+		}
+	}
+	if err := os.WriteFile(inPath, []byte(b.String()), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	opts := Options{Caller: "gatk", HardFilter: gatkDefaults(), SkipVerification: true}
+	vcfPath, err := FilterVcf(opts, inPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tf, err := os.Open(vcfPath + ".tbi")
+	if err != nil {
+		t.Fatalf("open .tbi: %v", err)
+	}
+	defer tf.Close()
+	tgz, err := gzip.NewReader(tf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx, err := tabix.ReadFrom(tgz)
+	if err != nil {
+		t.Fatalf("read .tbi: %v", err)
+	}
+	vf, err := os.Open(vcfPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vf.Close()
+	bz, err := bgzf.NewReader(vf, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, q := range []struct {
+		chrom    string
+		beg, end int
+	}{
+		{"chr1", 0, 1000},
+		{"chr1", 99_995, 105_000},
+		{"chr2", 0, 100},
+		{"chr2", 123_450, 123_560},
+	} {
+		chunks, err := idx.Chunks(q.chrom, q.beg, q.end)
+		if err != nil {
+			t.Fatalf("%v: %v", q, err)
+		}
+		cr, err := index.NewChunkReader(bz, chunks)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := 0
+		sc := bufio.NewScanner(cr)
+		for sc.Scan() {
+			f := strings.SplitN(sc.Text(), "\t", 3)
+			var pos int
+			fmt.Sscan(f[1], &pos)
+			if f[0] == q.chrom && pos-1 >= q.beg && pos-1 < q.end {
+				got++
+			}
+		}
+		want := 0
+		for p := 10; p <= n*10; p += 10 {
+			if p-1 >= q.beg && p-1 < q.end {
+				want++
+			}
+		}
+		if got != want {
+			t.Errorf("%s:%d-%d: index returned %d records, want %d", q.chrom, q.beg, q.end, got, want)
+		}
+	}
+}
+
+func TestFilterVcfLargeCoordinatesShortCircuitsTBIAndWritesCSI(t *testing.T) {
+	dir := t.TempDir()
+	// Position 600,000,000 exceeds the 2^29 bp (~536.8 Mb) .tbi limit (e.g. onion).
+	in := writeVCF(t, filepath.Join(dir, "onion.vcf"), []string{"S1"},
+		"Chr1\t1000\t.\tA\tG\t500\tPASS\t"+goodInfo+"\tGT:GQ\t0/1:60",
+		"Chr1\t600000000\t.\tC\tT\t500\tPASS\t"+goodInfo+"\tGT:GQ\t0/1:60",
+		"Chr1\t600000100\t.\tG\tA\t5\tPASS\t"+goodInfo+"\tGT:GQ\t0/1:60",
+	)
+	opts := Options{Caller: "gatk", HardFilter: gatkDefaults(), SkipVerification: true}
+	out, err := FilterVcf(opts, in)
+	if err != nil {
+		t.Fatalf("FilterVcf on >2^29 bp contig failed: %v", err)
+	}
+	if passed := readVCFRecords(t, out); len(passed) != 2 {
+		t.Fatalf("passed = %d, want 2", len(passed))
+	}
+	if rejected := readVCFRecords(t, filepath.Join(dir, "onion.lowqual.vcf.gz")); len(rejected) != 1 {
+		t.Fatalf("rejected = %d, want 1", len(rejected))
+	}
+	if _, err := os.Stat(out + ".tbi"); err == nil {
+		t.Fatal("unexpected .tbi written for coordinates > 2^29 bp")
+	}
+	if _, err := exec.LookPath("tabix"); err == nil {
+		if _, err := os.Stat(out + ".csi"); err != nil {
+			t.Fatalf("expected .csi fallback index when tabix is available: %v", err)
+		}
+	}
+}
+
+func TestFilterVcfToPlainVCF(t *testing.T) {
+	dir := t.TempDir()
+	in := writeVCF(t, filepath.Join(dir, "onion.raw.vcf"), []string{"S1"},
+		"Chr1\t600000000\t.\tC\tT\t500\tPASS\t"+goodInfo+"\tGT:GQ\t0/1:60",
+		"Chr1\t600000100\t.\tG\tA\t5\tPASS\t"+goodInfo+"\tGT:GQ\t0/1:60",
+	)
+	outPath := filepath.Join(dir, "onion.raw.hard_filtered.vcf")
+	opts := Options{Caller: "gatk", HardFilter: gatkDefaults(), SkipVerification: true}
+	got, err := FilterVcfTo(opts, in, outPath)
+	if err != nil {
+		t.Fatalf("FilterVcfTo plain .vcf failed: %v", err)
+	}
+	if got != outPath {
+		t.Fatalf("got %q, want %q", got, outPath)
+	}
+	raw, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(string(raw), "##fileformat=VCFv4.2\n") {
+		t.Fatalf("plain output does not look like uncompressed VCF: %q", string(raw[:min(len(raw), 40)]))
+	}
+	if passed := readVCFRecords(t, outPath); len(passed) != 1 {
+		t.Fatalf("plain passed = %d, want 1", len(passed))
+	}
+	if rejected := readVCFRecords(t, filepath.Join(dir, "onion.raw.lowqual.vcf.gz")); len(rejected) != 1 {
+		t.Fatalf("rejected = %d, want 1", len(rejected))
+	}
+	if _, err := os.Stat(outPath + ".tbi"); err == nil {
+		t.Fatal("plain .vcf output should not have a .tbi index")
 	}
 }
 

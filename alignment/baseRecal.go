@@ -309,7 +309,11 @@ func CreateKnownVariants(ref string, bam string, logFilePath string, gatkLogLeve
 		jlog.Info("BQSR", "PROGRAM", "HardFilterSNPs", "SAMPLE", bam, "CHROMOSOME", "ALL", "STATUS", "STARTED")
 		slog.Info("BQSR", "PROGRAM", "HardFilterSNPs", "SAMPLE", bam, "STATUS", "STARTED")
 
-		hfSnpVCF, err := variants.HardFilterSNPs(snpVCF, gatkLogLevel, verbose)
+		hfSnpVCF, err := variants.FilterVcf(variants.Options{
+			Caller:     "gatk",
+			HardFilter: variants.DefaultHardFilterConfig(),
+			Verbose:    verbose,
+		}, snpVCF)
 		if err != nil {
 			jlog.Error("BQSR", "PROGRAM", "HardFilterSNPs", "SAMPLE", bam, "CHROMOSOME", "ALL", "STATUS", fmt.Sprintf("FAILED - %v", err))
 			slog.Error("BQSR", "PROGRAM", "HardFilterSNPs", "SAMPLE", bam, "STATUS", fmt.Sprintf("FAILED - %v", err))
@@ -327,7 +331,11 @@ func CreateKnownVariants(ref string, bam string, logFilePath string, gatkLogLeve
 	} else {
 		jlog.Info("BQSR", "PROGRAM", "HardFilterINDELs", "SAMPLE", bam, "CHROMOSOME", "ALL", "STATUS", "STARTED")
 		slog.Info("BQSR", "PROGRAM", "HardFilterINDELs", "SAMPLE", bam, "STATUS", "STARTED")
-		hfIndelVCF, err := variants.HardFilterINDELs(indelVCF, gatkLogLevel, verbose)
+		hfIndelVCF, err := variants.FilterVcf(variants.Options{
+			Caller:     "gatk",
+			HardFilter: variants.DefaultHardFilterConfig(),
+			Verbose:    verbose,
+		}, indelVCF)
 		if err != nil {
 			jlog.Error("BQSR", "PROGRAM", "HardFilterINDELs", "SAMPLE", bam, "CHROMOSOME", "ALL", "STATUS", fmt.Sprintf("FAILED - %v", err))
 			slog.Error("BQSR", "PROGRAM", "HardFilterINDELs", "SAMPLE", bam, "STATUS", fmt.Sprintf("FAILED - %v", err))

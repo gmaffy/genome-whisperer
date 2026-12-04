@@ -14,6 +14,7 @@ import (
 	"github.com/fatih/color"
 	"github.com/gmaffy/genome-whisperer/alignment"
 	"github.com/gmaffy/genome-whisperer/utils"
+	"github.com/gmaffy/genome-whisperer/variants"
 )
 
 func isFwd(filename string) bool {
@@ -1299,17 +1300,9 @@ func createBootstrapKnownSites(refFasta, input, bamDir, gatkLogLevel string, opt
 	// Every name below must also be in bootstrapVCFStems, or cleanup leaves it.
 	vcfExt, idxExt := variantSuffixes(refFasta)
 	rawVCF := base + ".raw" + vcfExt
-	snpVCF := base + ".raw.SNP" + vcfExt
-	indelVCF := base + ".raw.INDEL" + vcfExt
-	snpColumns := base + ".raw.SNP.columns" + vcfExt
-	indelColumns := base + ".raw.INDEL.columns" + vcfExt
-	filteredSNP := base + ".raw.SNP.hard_filtered" + vcfExt
-	filteredINDEL := base + ".raw.INDEL.hard_filtered" + vcfExt
+	filteredVCF := base + ".raw.hard_filtered" + vcfExt
 	shardDir := filepath.Join(bamDir, "shards")
 
-	// Only the calling step has two implementations, so it carries a func while
-	// the filtering steps that follow it stay plain commands. Those read one VCF
-	// and write another and are not worth scattering at any genome size.
 	type bootstrapStep struct {
 		name   string
 		output string
@@ -1324,6 +1317,10 @@ func createBootstrapKnownSites(refFasta, input, bamDir, gatkLogLevel string, opt
 	wholeGenomeCall := fmt.Sprintf(`gatk --java-options "%s" HaplotypeCaller -R %s -I %s -O %s --tmp-dir %s`,
 		opts.javaOpts, shQuote(refFasta), shQuote(input), shQuote(rawVCF), shQuote(alignment.WorkTmpDir(rawVCF)))
 
+	// Single-pass Go hard filter (variants.FilterVcfTo) applies separate GATK
+	// SNP and INDEL thresholds in one pass, avoiding 6 GATK JVM invocations
+	// (SelectVariants + VariantFiltration + SelectVariants for each type).
+	// BaseRecalibrator accepts a combined SNP+INDEL known-sites VCF directly.
 	steps := []bootstrapStep{
 		{
 			name:   "HaplotypeCaller",
@@ -1336,34 +1333,26 @@ func createBootstrapKnownSites(refFasta, input, bamDir, gatkLogLevel string, opt
 			},
 		},
 		{
-			name:   "SelectVariants (SNP)",
-			output: snpVCF,
-			cmd:    fmt.Sprintf(`gatk --java-options "%s" SelectVariants -V %s --select-type-to-include SNP -O %s --verbosity %s`, opts.javaOpts, shQuote(rawVCF), shQuote(snpVCF), gatkLogLevel),
-		},
-		{
-			name:   "SelectVariants (INDEL)",
-			output: indelVCF,
-			cmd:    fmt.Sprintf(`gatk --java-options "%s" SelectVariants -V %s --select-type-to-include INDEL -O %s --verbosity %s`, opts.javaOpts, shQuote(rawVCF), shQuote(indelVCF), gatkLogLevel),
-		},
-		{
-			name:   "VariantFiltration (SNP)",
-			output: snpColumns,
-			cmd:    fmt.Sprintf(`gatk --java-options "%s" VariantFiltration -V %s -filter "QD < 2.0" --filter-name "QD2" -filter "QUAL < 30.0" --filter-name "QUAL30" -filter "SOR > 3.0" --filter-name "SOR3" -filter "FS > 60.0" --filter-name "FS60" -filter "MQ < 40.0" --filter-name "MQ40" -filter "MQRankSum < -12.5" --filter-name "MQRankSum-12.5" -filter "ReadPosRankSum < -8.0" --filter-name "ReadPosRankSum-8" -O %s --verbosity %s`, opts.javaOpts, shQuote(snpVCF), shQuote(snpColumns), gatkLogLevel),
-		},
-		{
-			name:   "SelectVariants (Filtered SNP)",
-			output: filteredSNP,
-			cmd:    fmt.Sprintf(`gatk --java-options "%s" SelectVariants --exclude-filtered -V %s -O %s --verbosity %s`, opts.javaOpts, shQuote(snpColumns), shQuote(filteredSNP), gatkLogLevel),
-		},
-		{
-			name:   "VariantFiltration (INDEL)",
-			output: indelColumns,
-			cmd:    fmt.Sprintf(`gatk --java-options "%s" VariantFiltration -V %s -filter "QD < 2.0" --filter-name "QD2" -filter "QUAL < 30.0" --filter-name "QUAL30" -filter "FS > 200.0" --filter-name "FS200" -filter "ReadPosRankSum < -20.0" --filter-name "ReadPosRankSum-20" -O %s --verbosity %s`, opts.javaOpts, shQuote(indelVCF), shQuote(indelColumns), gatkLogLevel),
-		},
-		{
-			name:   "SelectVariants (Filtered INDEL)",
-			output: filteredINDEL,
-			cmd:    fmt.Sprintf(`gatk --java-options "%s" SelectVariants --exclude-filtered -V %s -O %s --verbosity %s`, opts.javaOpts, shQuote(indelColumns), shQuote(filteredINDEL), gatkLogLevel),
+			name:   "FastFilter (SNPs + INDELs)",
+			output: filteredVCF,
+			run: func() error {
+				filterOpts := variants.Options{
+					Caller:     "gatk",
+					HardFilter: variants.DefaultHardFilterConfig(),
+					Verbose:    verbose,
+				}
+				if _, err := variants.FilterVcfTo(filterOpts, rawVCF, filteredVCF); err != nil {
+					return err
+				}
+				// Uncompressed .vcf output (used on >2^29 bp contigs like onion)
+				// needs a Tribble .idx for GATK BaseRecalibrator.
+				if vcfExt == ".vcf" {
+					idxCmd := fmt.Sprintf(`gatk --java-options "%s" IndexFeatureFile -I %s --verbosity %s`,
+						opts.javaOpts, shQuote(filteredVCF), gatkLogLevel)
+					return runGatk(idxCmd, verbose)
+				}
+				return nil
+			},
 		},
 	}
 
@@ -1391,7 +1380,7 @@ func createBootstrapKnownSites(refFasta, input, bamDir, gatkLogLevel string, opt
 		}
 	}
 
-	return []string{filteredSNP, filteredINDEL}, nil
+	return []string{filteredVCF}, nil
 }
 
 func createBootstrapKnownSitesOld(refFasta, input, gatkLogLevel string, verbose bool) ([]string, error) {
@@ -1459,19 +1448,21 @@ func pipelineIntermediates(sample string) []string {
 	// spellings, because variantSuffixes picks one per reference and cleanup
 	// is not told which reference the directory was run against.
 	for _, stem := range bootstrapVCFStems {
-		for _, ext := range [][2]string{{".vcf.gz", ".tbi"}, {".vcf", ".idx"}} {
-			vcf := sample + ".RGMD" + stem + ext[0]
-			names = append(names, vcf, vcf+ext[1])
-		}
+		vcfGz := sample + ".RGMD" + stem + ".vcf.gz"
+		names = append(names, vcfGz, vcfGz+".tbi", vcfGz+".csi")
+		vcfPlain := sample + ".RGMD" + stem + ".vcf"
+		names = append(names, vcfPlain, vcfPlain+".idx")
 	}
 	return names
 }
 
 // bootstrapVCFStems are the names createBootstrapKnownSites writes after the
-// rgmd stem and before the VCF extension. Listed here so cleanup can collect
-// them; a step added there without a name here is left behind on every run.
+// rgmd stem and before the VCF extension (including legacy SNP/INDEL split
+// stems so cleanup still removes older runs' intermediates).
 var bootstrapVCFStems = []string{
 	".raw",
+	".raw.hard_filtered",
+	".raw.lowqual",
 	".raw.SNP",
 	".raw.INDEL",
 	".raw.SNP.columns",

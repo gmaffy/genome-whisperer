@@ -110,6 +110,7 @@ const (
 	SuffixJointVcf  = ".joint.vcf.gz"
 	SuffixJointBcf  = ".joint.bcf"
 	SuffixHardFilt  = ".hard_filtered.vcf.gz"
+	SuffixLowQual   = ".lowqual.vcf.gz"
 	SuffixSnpEffVcf = ".snpEff.vcf"
 	SuffixSnpEffTsv = ".snpEff.tsv"
 	SuffixEffTsv    = ".snpEff_EFF.tsv"
