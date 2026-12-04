@@ -198,6 +198,16 @@ func TestFastFilterDeepVariantProfile(t *testing.T) {
 			minGQ:  20, want: false,
 		},
 		{
+			name:   "hom-ref high GQ does not rescue low-GQ ALT carrier",
+			record: "A01\t100\t.\tA\tG\t500\tPASS\t.\tGT:GQ\t0/1:5\t0/0:99",
+			minGQ:  20, want: false,
+		},
+		{
+			name:   "phased hom-alt and multiallelic ALT carriers pass when GQ >= minGQ",
+			record: "A01\t100\t.\tA\tG,T\t500\tPASS\t.\tGT:GQ\t0/0:99\t0|2:25",
+			minGQ:  20, want: true,
+		},
+		{
 			name:   "exactly at minGQ is kept",
 			record: "A01\t100\t.\tA\tG\t500\t.\t.\tGT:GQ\t0/1:20\t0/0:1",
 			minGQ:  20, want: true,
@@ -613,4 +623,127 @@ func modTime(t *testing.T, path string) time.Time {
 		t.Fatal(err)
 	}
 	return fi.ModTime()
+}
+
+func TestFilterVcfRebuildsWhenInputChangesWithSameSamples(t *testing.T) {
+	dir := t.TempDir()
+	in := writeVCF(t, filepath.Join(dir, "cohort.vcf"), []string{"S1", "S2"},
+		"A01\t100\t.\tA\tG\t500\tPASS\t"+goodInfo+"\tGT:GQ\t0/1:60\t0/0:60",
+	)
+	opts := Options{Caller: "gatk", HardFilter: gatkDefaults(), MinGQ: 20, SkipVerification: true}
+
+	out, err := FilterVcf(opts, in)
+	if err != nil {
+		t.Fatalf("first FilterVcf: %v", err)
+	}
+	if got := readVCFRecords(t, out); len(got) != 1 {
+		t.Fatalf("passed = %d, want 1", len(got))
+	}
+
+	// Rebuild input cohort.vcf with the SAME samples (S1, S2) but an additional
+	// chromosome/variant (simulating a repaired gVCF or newly merged chromosome).
+	time.Sleep(10 * time.Millisecond)
+	writeVCF(t, in, []string{"S1", "S2"},
+		"A01\t100\t.\tA\tG\t500\tPASS\t"+goodInfo+"\tGT:GQ\t0/1:60\t0/0:60",
+		"A02\t200\t.\tC\tT\t500\tPASS\t"+goodInfo+"\tGT:GQ\t0/0:60\t0/1:60",
+	)
+
+	if _, err := FilterVcf(opts, in); err != nil {
+		t.Fatalf("second FilterVcf after input update: %v", err)
+	}
+	if got := readVCFRecords(t, out); len(got) != 2 {
+		t.Fatalf("expected updated input to invalidate stale filtered VCF; got %d records, want 2", len(got))
+	}
+}
+
+func TestLowqualVcfCarriesFilterReasonTagsAndHeaders(t *testing.T) {
+	dir := t.TempDir()
+	in := writeVCF(t, filepath.Join(dir, "tags.vcf"), []string{"S1", "S2"},
+		"A01\t100\t.\tA\tG\t5\tPASS\t"+goodInfo+"\tGT:GQ\t0/1:60\t0/0:60",                       // LowQUAL
+		"A01\t200\t.\tA\tG\t500\t.\tQD=0.5;FS=1.0;SOR=0.5;MQ=60\tGT:GQ\t0/1:60\t0/0:60",         // LowQD
+		"A01\t300\t.\tA\tG\t500\tPASS\tQD=20;FS=99.0;SOR=0.5;MQ=60\tGT:GQ\t0/1:60\t0/0:60",      // HighFS
+		"A01\t400\t.\tA\tG\t500\tRefCall\t"+goodInfo+"\tGT:GQ\t0/1:60\t0/0:60",                  // preserves RefCall
+	)
+
+	opts := Options{Caller: "gatk", HardFilter: gatkDefaults(), SkipVerification: true}
+	if _, err := FilterVcf(opts, in); err != nil {
+		t.Fatalf("FilterVcf: %v", err)
+	}
+
+	rejPath := filepath.Join(dir, "tags.lowqual.vcf.gz")
+	recs := readVCFRecords(t, rejPath)
+	if len(recs) != 4 {
+		t.Fatalf("got %d rejected records, want 4: %v", len(recs), recs)
+	}
+	wantFilters := []string{"LowQUAL", "LowQD", "HighFS", "RefCall"}
+	for i, rec := range recs {
+		cols := strings.Split(rec, "\t")
+		if cols[6] != wantFilters[i] {
+			t.Errorf("record %d FILTER = %q, want %q (line: %s)", i, cols[6], wantFilters[i], rec)
+		}
+	}
+
+	// Verify ##FILTER definitions exist in .lowqual.vcf.gz header and no .tmp files remain.
+	r, cleanup, err := openVCFHeader(rejPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	var hdrLines strings.Builder
+	sc := bufio.NewScanner(r)
+	for sc.Scan() {
+		line := sc.Text()
+		if !strings.HasPrefix(line, "#") {
+			break
+		}
+		hdrLines.WriteString(line + "\n")
+	}
+	for _, wantID := range []string{"ID=LowQUAL", "ID=LowQD", "ID=HighFS", "ID=LowGQ"} {
+		if !strings.Contains(hdrLines.String(), wantID) {
+			t.Errorf(".lowqual.vcf.gz header missing %s", wantID)
+		}
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.Contains(e.Name(), ".tmp") {
+			t.Errorf("leftover temp file %q in %s", e.Name(), dir)
+		}
+	}
+}
+
+func TestDeepVariantSpanningDeletionDoesNotRescueLowGQAlt(t *testing.T) {
+	dir := t.TempDir()
+	// Allele 1 = G (true SNP), Allele 2 = * (spanning deletion).
+	// S1 carries G with low GQ=5; S2 carries only * (0/2) with high GQ=99.
+	in := writeVCF(t, filepath.Join(dir, "dv_star.vcf"), []string{"S1", "S2"},
+		"A01\t100\t.\tA\tG,*\t500\tPASS\t.\tGT:GQ\t0/1:5\t0/2:99",
+	)
+	opts := Options{Caller: "deepvariant", HardFilter: gatkDefaults(), MinGQ: 20, SkipVerification: true}
+	out, err := FilterVcf(opts, in)
+	if err != nil {
+		t.Fatalf("FilterVcf: %v", err)
+	}
+	if passed := readVCFRecords(t, out); len(passed) != 0 {
+		t.Fatalf("spanning deletion carrier should not rescue low-GQ SNP; got %v", passed)
+	}
+	rej := readVCFRecords(t, filepath.Join(dir, "dv_star.lowqual.vcf.gz"))
+	if len(rej) != 1 || strings.Split(rej[0], "\t")[6] != "LowGQ" {
+		t.Fatalf("expected rejected record tagged LowGQ, got: %v", rej)
+	}
+}
+
+func TestFilterWorkerBudgets(t *testing.T) {
+	for _, procs := range []int{0, 1, 2, 4, 16, 64} {
+		fw, pw, rw := filterWorkerBudgets(procs)
+		if fw < 1 || pw < 1 || rw < 1 {
+			t.Errorf("procs=%d gave non-positive worker count: %d/%d/%d", procs, fw, pw, rw)
+		}
+		if procs >= 4 && fw+pw+rw > procs*2 {
+			t.Errorf("procs=%d oversubscribed workers: %d+%d+%d", procs, fw, pw, rw)
+		}
+	}
 }

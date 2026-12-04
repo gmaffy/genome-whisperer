@@ -2,9 +2,12 @@ package variants
 
 import (
 	"bufio"
+	"bytes"
+	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -80,9 +83,34 @@ func FinalVcfPath(opts Options) string {
 	return filepath.Join(JointVcfDir(opts), name)
 }
 
+// openVCFHeader opens a plain or gzip/bgzip-compressed VCF with a lightweight
+// single-stream reader suited for header-only scans (avoiding an 8-goroutine
+// BGZF worker pool when only reading up to #CHROM).
+func openVCFHeader(path string) (io.Reader, func(), error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	var magic [2]byte
+	n, _ := io.ReadFull(f, magic[:])
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		f.Close()
+		return nil, nil, err
+	}
+	if n == 2 && magic[0] == 0x1f && magic[1] == 0x8b {
+		gz, err := gzip.NewReader(f)
+		if err != nil {
+			f.Close()
+			return nil, nil, fmt.Errorf("open gzip: %w", err)
+		}
+		return gz, func() { gz.Close(); f.Close() }, nil
+	}
+	return f, func() { f.Close() }, nil
+}
+
 // vcfSampleNames reads the sample columns from a VCF or gVCF header.
 func vcfSampleNames(vcf string) ([]string, error) {
-	in, cleanup, err := openVCF(vcf)
+	in, cleanup, err := openVCFHeader(vcf)
 	if err != nil {
 		return nil, fmt.Errorf("open %q: %w", vcf, err)
 	}
@@ -221,6 +249,28 @@ func contigOrderViolation(contigs []string, order map[string]int) string {
 	return ""
 }
 
+// indexCompressedVcf builds a .tbi index for vcf, falling back to .csi when
+// coordinates exceed the 2^29 bp TBI ceiling.
+func indexCompressedVcf(vcf string, verbose bool) error {
+	if err := utils.RunExec(verbose, "bcftools", "index", "--tbi", "--force", vcf); err == nil {
+		return nil
+	}
+	_ = os.Remove(vcf + ".tbi")
+	if err := utils.RunExec(verbose, "bcftools", "index", "--csi", "--force", vcf); err != nil {
+		return fmt.Errorf("indexing %s: %w", vcf, err)
+	}
+	return nil
+}
+
+func hasVcfIndex(vcf string) bool {
+	for _, ext := range []string{".tbi", ".csi", ".idx"} {
+		if _, err := os.Stat(vcf + ext); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
 // sortVcfToDictOrder rewrites unsorted into sorted in the contig order the VCF's
 // own header declares, which GATK writes from the reference dictionary. bcftools
 // does this with an external merge sort, so a group with hundreds of contigs
@@ -232,12 +282,50 @@ func sortVcfToDictOrder(unsorted, sorted, tmpDir string, verbose bool) error {
 		return fmt.Errorf("creating %s: %w", sortTmp, err)
 	}
 
-	cmd := fmt.Sprintf(`bcftools sort -T %s -O z --write-index=tbi -o %s %s`,
-		sortTmp, sorted, unsorted)
-	if err := utils.RunCmd(cmd, verbose); err != nil {
+	if err := utils.RunExec(verbose, "bcftools", "sort", "-T", sortTmp, "-O", "z", "-o", sorted, unsorted); err != nil {
 		return fmt.Errorf("bcftools sort %s: %w", unsorted, err)
 	}
-	return nil
+	return indexCompressedVcf(sorted, verbose)
+}
+
+// perGvcfSampleNames reads sample names from every gVCF concurrently while
+// preserving input slice order.
+func perGvcfSampleNames(gvcfs []string) ([][]string, error) {
+	if len(gvcfs) == 0 {
+		return nil, nil
+	}
+	workers := 8
+	if len(gvcfs) < workers {
+		workers = len(gvcfs)
+	}
+
+	out := make([][]string, len(gvcfs))
+	errs := make([]error, len(gvcfs))
+
+	ch := make(chan int, len(gvcfs))
+	for i := range gvcfs {
+		ch <- i
+	}
+	close(ch)
+
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range ch {
+				out[i], errs[i] = vcfSampleNames(gvcfs[i])
+			}
+		}()
+	}
+	wg.Wait()
+
+	for i, err := range errs {
+		if err != nil {
+			return nil, fmt.Errorf("reading sample name from %s: %w", gvcfs[i], err)
+		}
+	}
+	return out, nil
 }
 
 // writeSampleMap writes the GenomicsDBImport sample map (sample<TAB>path).
@@ -247,6 +335,11 @@ func sortVcfToDictOrder(unsorted, sorted, tmpDir string, verbose bool) error {
 // a duplicated sample name is an error here instead of a confusing failure
 // several minutes into the import.
 func writeSampleMap(path string, gvcfs []string) error {
+	perFile, err := perGvcfSampleNames(gvcfs)
+	if err != nil {
+		return err
+	}
+
 	f, err := os.Create(path)
 	if err != nil {
 		return fmt.Errorf("creating sample map %s: %w", path, err)
@@ -254,11 +347,8 @@ func writeSampleMap(path string, gvcfs []string) error {
 	defer f.Close()
 
 	seen := make(map[string]string, len(gvcfs))
-	for _, gvcf := range gvcfs {
-		names, nErr := vcfSampleNames(gvcf)
-		if nErr != nil {
-			return fmt.Errorf("reading sample name from %s: %w", gvcf, nErr)
-		}
+	for i, gvcf := range gvcfs {
+		names := perFile[i]
 		if len(names) != 1 {
 			return fmt.Errorf("%s: expected 1 sample, got %d", gvcf, len(names))
 		}
@@ -270,7 +360,7 @@ func writeSampleMap(path string, gvcfs []string) error {
 			return fmt.Errorf("writing sample map: %w", wErr)
 		}
 	}
-	return nil
+	return f.Close()
 }
 
 // FindExistingGvcfs inventories the gVCFs already on disk, grouped by chromosome,
@@ -305,23 +395,59 @@ func FindExistingGvcfs(opts Options) (map[string][]string, int, error) {
 		labels = append(labels, "contigs")
 	}
 
-	gvcfs := make(map[string][]string)
+	type checkItem struct {
+		sample SampleWork
+		label  string
+		path   string
+	}
+	items := make([]checkItem, 0, len(samples)*len(labels))
 	for _, s := range samples {
 		for _, label := range labels {
-			theGVCF := GvcfPath(opts, s, label)
-			if _, sErr := os.Stat(theGVCF); sErr != nil {
-				color.Red("[%s] gVCF missing for %s: %s\n", s.Sample, label, theGVCF)
-				continue
-			}
-			if !opts.SkipVerification {
-				if vErr := utils.ValidateGvcf(theGVCF, opts.Verbose, opts.Quick); vErr != nil {
-					color.Red("[%s] gVCF for %s is corrupt: %v\n", s.Sample, label, vErr)
-					continue
-				}
-			}
-			gvcfs[label] = append(gvcfs[label], theGVCF)
+			items = append(items, checkItem{sample: s, label: label, path: GvcfPath(opts, s, label)})
 		}
 	}
+
+	workers := runtime.NumCPU() / jobThreads(opts)
+	if workers < 1 {
+		workers = 1
+	}
+	if workers > len(items) && len(items) > 0 {
+		workers = len(items)
+	}
+
+	itemCh := make(chan checkItem, len(items))
+	for _, it := range items {
+		itemCh <- it
+	}
+	close(itemCh)
+
+	var (
+		mu    sync.Mutex
+		wg    sync.WaitGroup
+		gvcfs = make(map[string][]string)
+	)
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for it := range itemCh {
+				if _, sErr := os.Stat(it.path); sErr != nil {
+					color.Red("[%s] gVCF missing for %s: %s\n", it.sample.Sample, it.label, it.path)
+					continue
+				}
+				if !opts.SkipVerification {
+					if vErr := utils.ValidateGvcf(it.path, opts.Verbose, opts.Quick); vErr != nil {
+						color.Red("[%s] gVCF for %s is corrupt: %v\n", it.sample.Sample, it.label, vErr)
+						continue
+					}
+				}
+				mu.Lock()
+				gvcfs[it.label] = append(gvcfs[it.label], it.path)
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
 
 	for label := range gvcfs {
 		sort.Strings(gvcfs[label])
@@ -522,14 +648,24 @@ func mergeChromGATK(opts Options, chrom string, seqs []SeqInfo, gvcfs []string, 
 			return fmt.Errorf("%s: %w", chrom, iErr)
 		}
 
-		gDBCmd := fmt.Sprintf(
-			`gatk --java-options "-Xmx%dg -Xms%dg" GenomicsDBImport --sample-name-map %s `+
-				`--genomicsdb-workspace-path %s --tmp-dir %s -L %s%s `+
-				`--genomicsdb-shared-posixfs-optimizations true --batch-size 50 `+
-				`--bypass-feature-reader --verbosity %s`,
-			importHeapGB, importHeapGB, sampleMap, theDB, tmpDir, regionArg, extraArgs, opts.GatkLogLevel,
+		gdbArgs := []string{
+			"--java-options", fmt.Sprintf("-Xmx%dg -Xms%dg -XX:ParallelGCThreads=2", importHeapGB, importHeapGB),
+			"GenomicsDBImport",
+			"--sample-name-map", sampleMap,
+			"--genomicsdb-workspace-path", theDB,
+			"--tmp-dir", tmpDir,
+			"-L", regionArg,
+		}
+		if extraArgs != "" {
+			gdbArgs = append(gdbArgs, strings.Fields(extraArgs)...)
+		}
+		gdbArgs = append(gdbArgs,
+			"--genomicsdb-shared-posixfs-optimizations", "true",
+			"--batch-size", "50",
+			"--bypass-feature-reader",
+			"--verbosity", opts.GatkLogLevel,
 		)
-		if rErr := utils.RunCmd(gDBCmd, opts.Verbose); rErr != nil {
+		if rErr := utils.RunExec(opts.Verbose, "gatk", gdbArgs...); rErr != nil {
 			return fmt.Errorf("gatk GenomicsDBImport: %w", rErr)
 		}
 
@@ -542,26 +678,41 @@ func mergeChromGATK(opts Options, chrom string, seqs []SeqInfo, gvcfs []string, 
 	// its final path: GenomicsDB emits one partition per interval and
 	// GenotypeGVCFs walks them in lexicographic name order, so the records come
 	// out with scaffold_1037 ahead of scaffold_104. It is written to scratch and
-	// sorted into place instead. A single-sequence group has nothing to reorder
-	// and is written directly.
-	genoOut := jointVCF
+	// sorted into place instead. Single-sequence groups write to a temporary
+	// path beside jointVCF and rename atomically on completion.
+	tmpJointVCF := tempGvcfPath(jointVCF)
+	cleanupVcfTemp(tmpJointVCF)
+
+	genoOut := tmpJointVCF
 	if len(seqs) > 1 {
 		genoOut = filepath.Join(tmpDir, filepath.Base(jointVCF)+".unsorted.vcf.gz")
 	}
 
-	genoCmd := fmt.Sprintf(
-		`gatk --java-options "-Xmx%dg" GenotypeGVCFs -R %s -V gendb://%s -O %s --tmp-dir %s --verbosity %s`,
-		genotypeHeapGB, opts.RefFasta, theDB, genoOut, tmpDir, opts.GatkLogLevel,
-	)
-	if err := utils.RunCmd(genoCmd, opts.Verbose); err != nil {
+	genoArgs := []string{
+		"--java-options", fmt.Sprintf("-Xmx%dg -XX:ParallelGCThreads=2", genotypeHeapGB),
+		"GenotypeGVCFs",
+		"-R", opts.RefFasta,
+		"-V", "gendb://" + theDB,
+		"-O", genoOut,
+		"--tmp-dir", tmpDir,
+		"--verbosity", opts.GatkLogLevel,
+	}
+	if err := utils.RunExec(opts.Verbose, "gatk", genoArgs...); err != nil {
+		cleanupVcfTemp(tmpJointVCF)
 		return fmt.Errorf("gatk GenotypeGVCFs: %w", err)
 	}
 
-	if genoOut != jointVCF {
+	if genoOut != tmpJointVCF {
 		color.Cyan("%s[%s] sorting %d sequences into dictionary order\n", tag, chrom, len(seqs))
-		if err := sortVcfToDictOrder(genoOut, jointVCF, tmpDir, opts.Verbose); err != nil {
+		if err := sortVcfToDictOrder(genoOut, tmpJointVCF, tmpDir, opts.Verbose); err != nil {
+			cleanupVcfTemp(tmpJointVCF)
 			return err
 		}
+	}
+
+	if err := commitVcfOutput(tmpJointVCF, jointVCF); err != nil {
+		cleanupVcfTemp(tmpJointVCF)
+		return err
 	}
 
 	// The workspace is large and is not needed once the joint VCF exists. The
@@ -573,17 +724,111 @@ func mergeChromGATK(opts Options, chrom string, seqs []SeqInfo, gvcfs []string, 
 	return nil
 }
 
-// mergeChromGlnexus joint-genotypes one chromosome with glnexus_cli, then
-// converts the BCF to a bgzipped, indexed VCF.
-//
-// memGB and threads are this job's share of the machine. Left to itself
-// glnexus_cli claims most of the system's memory and every core, which is
-// correct for one job and ruinous for several running side by side, so both are
-// passed explicitly.
-//
-// The GLnexus database lives under opts.LocalWorkDir, not the NAS JointVcfDir
-// is on — like GenomicsDB, it does heavy small-file random I/O that performs
-// badly over the network.
+func buildGlnexusArgs(preset, glnexusDB, gvcfList string, threads, memGB int) []string {
+	if threads < 1 {
+		threads = 1
+	}
+	if memGB < 1 {
+		memGB = glnexusJobMinMemGB
+	}
+	return []string{
+		"--config", preset,
+		"--dir", glnexusDB,
+		"--threads", strconv.Itoa(threads),
+		"--mem-gbytes", strconv.Itoa(memGB),
+		"--list", gvcfList,
+	}
+}
+
+func writeGvcfListFile(path string, gvcfs []string) error {
+	f, err := os.Create(path)
+	if err != nil {
+		return fmt.Errorf("creating gVCF list %s: %w", path, err)
+	}
+	for _, g := range gvcfs {
+		if _, wErr := fmt.Fprintln(f, g); wErr != nil {
+			f.Close()
+			return fmt.Errorf("writing gVCF list %s: %w", path, wErr)
+		}
+	}
+	if cErr := f.Close(); cErr != nil {
+		return fmt.Errorf("closing gVCF list %s: %w", path, cErr)
+	}
+	return nil
+}
+
+func runGlnexusToBgzipVcf(preset, glnexusDB, gvcfList, outVcfGz string, threads, memGB int, verbose bool) error {
+	bgzipThreads := threads
+	if bgzipThreads > 4 {
+		bgzipThreads = 4
+	}
+	if bgzipThreads < 1 {
+		bgzipThreads = 1
+	}
+
+	glArgs := buildGlnexusArgs(preset, glnexusDB, gvcfList, threads, memGB)
+	bcfArgs := []string{"view", "--threads", strconv.Itoa(bgzipThreads), "-O", "z", "-o", outVcfGz, "-"}
+
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		return fmt.Errorf("creating glnexus pipe: %w", err)
+	}
+
+	glCmd := exec.Command("glnexus_cli", glArgs...)
+	bcfCmd := exec.Command("bcftools", bcfArgs...)
+	glCmd.Stdout = pw
+	bcfCmd.Stdin = pr
+
+	var glErrBuf, bcfErrBuf bytes.Buffer
+	if verbose {
+		glLog := utils.LogWriter()
+		defer glLog.Close()
+		bcfLog := utils.LogWriter()
+		defer bcfLog.Close()
+		glCmd.Stderr = glLog
+		bcfCmd.Stdout = bcfLog
+		bcfCmd.Stderr = bcfLog
+	} else {
+		glCmd.Stderr = &glErrBuf
+		bcfCmd.Stdout = io.Discard
+		bcfCmd.Stderr = &bcfErrBuf
+	}
+
+	if err := glCmd.Start(); err != nil {
+		pr.Close()
+		pw.Close()
+		return fmt.Errorf("starting glnexus_cli: %w", err)
+	}
+	pw.Close()
+
+	if err := bcfCmd.Start(); err != nil {
+		pr.Close()
+		_ = glCmd.Process.Kill()
+		_ = glCmd.Wait()
+		return fmt.Errorf("starting bcftools view: %w", err)
+	}
+	pr.Close()
+
+	bcfErr := bcfCmd.Wait()
+	glErr := glCmd.Wait()
+	if glErr != nil {
+		if msg := strings.TrimSpace(glErrBuf.String()); msg != "" {
+			return fmt.Errorf("glnexus_cli: %w: %s", glErr, msg)
+		}
+		return fmt.Errorf("glnexus_cli: %w", glErr)
+	}
+	if bcfErr != nil {
+		if msg := strings.TrimSpace(bcfErrBuf.String()); msg != "" {
+			return fmt.Errorf("bcftools view: %w: %s", bcfErr, msg)
+		}
+		return fmt.Errorf("bcftools view: %w", bcfErr)
+	}
+	return nil
+}
+
+// mergeChromGlnexus joint-genotypes one chromosome with glnexus_cli, streaming
+// BCF directly into bcftools view -O z (avoiding writing an intermediate .bcf
+// to NAS storage or hitting ARG_MAX on large gVCF lists).
 func mergeChromGlnexus(opts Options, chrom string, gvcfs []string, jointVCF, tag string, memGB, threads int) error {
 	workDir := mergeWorkDir(opts, chrom)
 	if err := os.MkdirAll(workDir, 0755); err != nil {
@@ -595,28 +840,34 @@ func mergeChromGlnexus(opts Options, chrom string, gvcfs []string, jointVCF, tag
 		return fmt.Errorf("removing %s: %w", glnexusDB, err)
 	}
 
+	gvcfList := filepath.Join(workDir, "gvcfs.list")
+	if err := writeGvcfListFile(gvcfList, gvcfs); err != nil {
+		return err
+	}
+
 	preset := "DeepVariant"
 	if strings.ToLower(opts.Caller) == "gatk" {
 		preset = "gatk"
 	}
 
-	jointBCF := strings.TrimSuffix(jointVCF, ".vcf.gz") + ".bcf"
-	glnexusCmd := fmt.Sprintf(`glnexus_cli --config %s --dir %s --threads %d --mem-gbytes %d %s > %s`,
-		preset, glnexusDB, threads, memGB, strings.Join(gvcfs, " "), jointBCF)
-	if err := utils.RunCmd(glnexusCmd, opts.Verbose); err != nil {
-		return fmt.Errorf("glnexus_cli: %w", err)
+	tmpJointVCF := tempGvcfPath(jointVCF)
+	cleanupVcfTemp(tmpJointVCF)
+
+	if err := runGlnexusToBgzipVcf(preset, glnexusDB, gvcfList, tmpJointVCF, threads, memGB, opts.Verbose); err != nil {
+		cleanupVcfTemp(tmpJointVCF)
+		return err
 	}
 
-	bcfCmd := fmt.Sprintf(`bcftools view %s | bgzip -@ 4 -c > %s`, jointBCF, jointVCF)
-	if err := utils.RunCmd(bcfCmd, opts.Verbose); err != nil {
-		return fmt.Errorf("bcftools view: %w", err)
+	if err := indexCompressedVcf(tmpJointVCF, opts.Verbose); err != nil {
+		cleanupVcfTemp(tmpJointVCF)
+		return err
 	}
 
-	if err := utils.RunCmd(fmt.Sprintf(`tabix -f -p vcf %s`, jointVCF), opts.Verbose); err != nil {
-		return fmt.Errorf("indexing %s: %w", jointVCF, err)
+	if err := commitVcfOutput(tmpJointVCF, jointVCF); err != nil {
+		cleanupVcfTemp(tmpJointVCF)
+		return err
 	}
 
-	os.Remove(jointBCF)
 	if rErr := os.RemoveAll(workDir); rErr != nil {
 		color.Yellow("could not clean up %s: %v\n", workDir, rErr)
 	}
@@ -725,6 +976,12 @@ func MergeGvcfs(opts Options, gvcfs map[string][]string) (string, error) {
 		seqsFor["contigs"] = contigs
 	}
 
+	if opts.StrictCompleteness {
+		if err := checkPreMergeCompleteness(seqsFor, gvcfs, expected); err != nil {
+			return "", err
+		}
+	}
+
 	labels := make([]string, 0, len(gvcfs))
 	for label, paths := range gvcfs {
 		if len(paths) < expected {
@@ -817,8 +1074,8 @@ func MergeGvcfs(opts Options, gvcfs map[string][]string) (string, error) {
 		}
 	}
 
-	if len(jointVcfs) == 0 {
-		return "", fmt.Errorf("no chromosome merged successfully")
+	if err := checkPostMergeCompleteness(opts.StrictCompleteness, len(jointVcfs), len(labels)); err != nil {
+		return "", err
 	}
 	if len(jointVcfs) != len(labels) {
 		color.Yellow("%d of %d chromosome group(s) merged; the concatenated VCF will be incomplete\n",
@@ -827,21 +1084,95 @@ func MergeGvcfs(opts Options, gvcfs map[string][]string) (string, error) {
 
 	// ==================================== Concatenate ========================================= //
 
+	outFinalVCF := FinalVcfPath(opts)
+	markerPath := outFinalVCF + ".concat.done"
+	concatFP, fpErr := concatFingerprint(jointVcfs)
+	if fpErr == nil && canReuseConcatVcf(opts, outFinalVCF, markerPath, concatFP) {
+		color.Green("Concatenated multi-sample VCF is up to date, reusing: %s\n\n", outFinalVCF)
+		return outFinalVCF, nil
+	}
+
 	color.Cyan("=========================== Concatenating %d joint VCF(s) ===========================\n\n", len(jointVcfs))
 
-	finalVCF, err := ConcatenateVcfs(jointVcfs, FinalVcfPath(opts), opts.Verbose)
+	finalVCF, err := ConcatenateVcfs(jointVcfs, outFinalVCF, opts.Verbose)
 	if err != nil {
 		return "", fmt.Errorf("concatenating VCFs: %w", err)
 	}
 
-	if _, iErr := os.Stat(finalVCF + ".tbi"); iErr != nil {
-		if tErr := utils.RunCmd(fmt.Sprintf(`tabix -f -p vcf %s`, finalVCF), opts.Verbose); tErr != nil {
-			return "", fmt.Errorf("indexing %s: %w", finalVCF, tErr)
+	if !hasVcfIndex(finalVCF) {
+		if err := indexCompressedVcf(finalVCF, opts.Verbose); err != nil {
+			return "", err
 		}
+	}
+
+	if fpErr == nil {
+		_ = os.WriteFile(markerPath, []byte(concatFP), 0644)
 	}
 
 	color.Green("Multi-sample VCF: %s\n\n", finalVCF)
 	return finalVCF, nil
+}
+
+func checkPreMergeCompleteness(seqsFor map[string][]SeqInfo, gvcfs map[string][]string, expected int) error {
+	// Standalone explicit --gvcf list arrives under synthetic "all".
+	if _, isExplicitAll := gvcfs["all"]; isExplicitAll && len(gvcfs) == 1 {
+		if len(gvcfs["all"]) < expected {
+			return fmt.Errorf("incomplete gVCF set: got %d of %d expected samples", len(gvcfs["all"]), expected)
+		}
+		return nil
+	}
+	var missing []string
+	for label := range seqsFor {
+		if len(gvcfs[label]) < expected {
+			missing = append(missing, fmt.Sprintf("%s (%d/%d)", label, len(gvcfs[label]), expected))
+		}
+	}
+	sort.Strings(missing)
+	if len(missing) > 0 {
+		return fmt.Errorf("incomplete gVCF set across %d chromosome group(s): %s", len(missing), strings.Join(missing, ", "))
+	}
+	return nil
+}
+
+func checkPostMergeCompleteness(strict bool, mergedCount, totalLabels int) error {
+	if mergedCount == 0 {
+		return fmt.Errorf("no chromosome merged successfully")
+	}
+	if strict && mergedCount != totalLabels {
+		return fmt.Errorf("incomplete merge: only %d of %d chromosome group(s) merged successfully", mergedCount, totalLabels)
+	}
+	return nil
+}
+
+func concatFingerprint(vcfs []string) (string, error) {
+	h := sha256.New()
+	for _, vcf := range vcfs {
+		info, err := os.Stat(vcf)
+		if err != nil {
+			return "", fmt.Errorf("stat %s: %w", vcf, err)
+		}
+		fmt.Fprintf(h, "vcf\t%s\t%d\t%d\n", vcf, info.Size(), info.ModTime().UnixNano())
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func canReuseConcatVcf(opts Options, finalVCF, markerPath, wantFP string) bool {
+	if _, err := os.Stat(finalVCF); err != nil {
+		return false
+	}
+	if !hasVcfIndex(finalVCF) {
+		return false
+	}
+	recorded, err := os.ReadFile(markerPath)
+	if err != nil || strings.TrimSpace(string(recorded)) != wantFP {
+		return false
+	}
+	if !opts.SkipVerification {
+		if err := utils.ValidateGvcf(finalVCF, opts.Verbose, true); err != nil {
+			return false
+		}
+	}
+	return true
 }
 
 // mergeOneGroup produces the joint VCF for one chromosome group and returns its
@@ -899,8 +1230,7 @@ func mergeOneGroup(opts Options, merger, label string, seqs []SeqInfo, gvcfs []s
 			color.Green("%s[%s] joint VCF is up to date, reusing: %s\n", tag, label, jointVCF)
 			return jointVCF
 		}
-		os.Remove(jointVCF)
-		os.Remove(jointVCF + ".tbi")
+		cleanupVcfTemp(jointVCF)
 	}
 
 	color.Cyan("%s[%s] merging %d gVCFs ...\n\n", tag, label, len(gvcfs))
@@ -1063,12 +1393,12 @@ func mergeJobs(opts Options, merger string, groups int) (jobs, memPerJobGB int) 
 
 // allGvcfSampleNames collects the sample name from each gVCF in order.
 func allGvcfSampleNames(gvcfs []string) ([]string, error) {
+	perFile, err := perGvcfSampleNames(gvcfs)
+	if err != nil {
+		return nil, err
+	}
 	var all []string
-	for _, gvcf := range gvcfs {
-		names, err := vcfSampleNames(gvcf)
-		if err != nil {
-			return nil, err
-		}
+	for _, names := range perFile {
 		all = append(all, names...)
 	}
 	return all, nil
@@ -1146,25 +1476,38 @@ func concatProgress(vcfs []string) (*progressbar.ProgressBar, func(line string))
 	}
 }
 
-// ConcatenateVcfs writes vcfs into outVCF with gatk MergeVcfs, copying instead
-// when there is only one input. vcfs must already be in reference-dictionary
-// order; MergeVcfs will not reorder them.
+// ConcatenateVcfs writes vcfs into outVCF with bcftools concat (using fast
+// raw-BGZF --naive concatenation when all inputs are compatible .vcf.gz files
+// and falling back to multi-threaded bcftools concat otherwise), copying
+// instead when there is only one input. vcfs must already be in
+// reference-dictionary order.
 //
-// The destination is passed in rather than derived here, so every VCF name in the
-// package comes from JointVcfPath or FinalVcfPath and cannot drift.
+// Outputs are written to a temporary path beside outVCF and renamed atomically
+// with their companion index.
 func ConcatenateVcfs(vcfs []string, outVCF string, verbose bool) (string, error) {
 	if len(vcfs) == 0 {
 		return "", fmt.Errorf("no VCFs to concatenate")
 	}
 
+	tmpOut := tempGvcfPath(outVCF)
+	cleanupVcfTemp(tmpOut)
+
 	if len(vcfs) == 1 {
-		if err := utils.CopyFile(vcfs[0], outVCF); err != nil {
+		if err := utils.CopyFile(vcfs[0], tmpOut); err != nil {
+			cleanupVcfTemp(tmpOut)
 			return "", fmt.Errorf("copying %s to %s: %w", vcfs[0], outVCF, err)
 		}
-		if _, statErr := os.Stat(vcfs[0] + ".tbi"); statErr == nil {
-			if cErr := utils.CopyFile(vcfs[0]+".tbi", outVCF+".tbi"); cErr != nil {
-				return "", fmt.Errorf("copying index %s.tbi to %s.tbi: %w", vcfs[0], outVCF, cErr)
+		for _, ext := range []string{".tbi", ".csi", ".idx"} {
+			if _, statErr := os.Stat(vcfs[0] + ext); statErr == nil {
+				if cErr := utils.CopyFile(vcfs[0]+ext, tmpOut+ext); cErr != nil {
+					cleanupVcfTemp(tmpOut)
+					return "", fmt.Errorf("copying index %s%s to %s%s: %w", vcfs[0], ext, outVCF, ext, cErr)
+				}
 			}
+		}
+		if err := commitVcfOutput(tmpOut, outVCF); err != nil {
+			cleanupVcfTemp(tmpOut)
+			return "", err
 		}
 		return outVCF, nil
 	}
@@ -1176,32 +1519,46 @@ func ConcatenateVcfs(vcfs []string, outVCF string, verbose bool) (string, error)
 	vcfListPath := filepath.Join(tmpDir,
 		strings.TrimSuffix(filepath.Base(outVCF), ".vcf.gz")+".vcfs.list")
 	defer os.Remove(vcfListPath)
-	f, err := os.Create(vcfListPath)
-	if err != nil {
-		return "", fmt.Errorf("creating %s: %w", vcfListPath, err)
+	if err := writeGvcfListFile(vcfListPath, vcfs); err != nil {
+		return "", err
 	}
-	for _, vcf := range vcfs {
-		if _, wErr := fmt.Fprintf(f, "%s\n", vcf); wErr != nil {
-			f.Close()
-			return "", fmt.Errorf("writing %s: %w", vcfListPath, wErr)
+
+	allBgzip := strings.HasSuffix(strings.ToLower(outVCF), ".gz")
+	for _, v := range vcfs {
+		if !strings.HasSuffix(strings.ToLower(v), ".vcf.gz") {
+			allBgzip = false
+			break
 		}
 	}
-	if cErr := f.Close(); cErr != nil {
-		return "", fmt.Errorf("closing %s: %w", vcfListPath, cErr)
+
+	outFmt := "z"
+	if !strings.HasSuffix(strings.ToLower(outVCF), ".gz") {
+		outFmt = "v"
 	}
 
-	// The concatenation is minutes of work inside java, so nothing on this side
-	// knows how far along it is. MergeVcfs does, and says so in its own log, so
-	// the bar is driven from that — read whether or not --verbose is asking to
-	// see it.
-	bar, advance := concatProgress(vcfs)
-	defer utils.AttachBar(bar)()
-
-	cmd := fmt.Sprintf(`gatk MergeVcfs -I %s -O %s --TMP_DIR %s`, vcfListPath, outVCF, tmpDir)
-	if err := utils.RunCmdScan(cmd, verbose, advance); err != nil {
-		return "", fmt.Errorf("gatk MergeVcfs: %w", err)
+	var concatErr error
+	if allBgzip {
+		concatErr = utils.RunExec(verbose, "bcftools", "concat", "--naive", "-f", vcfListPath, "-O", "z", "-o", tmpOut)
 	}
-	_ = bar.Finish()
+	if !allBgzip || concatErr != nil {
+		cleanupVcfTemp(tmpOut)
+		concatErr = utils.RunExec(verbose, "bcftools", "concat", "--threads", "4", "-f", vcfListPath, "-O", outFmt, "-o", tmpOut)
+	}
+	if concatErr != nil {
+		cleanupVcfTemp(tmpOut)
+		return "", fmt.Errorf("bcftools concat: %w", concatErr)
+	}
 
+	if outFmt == "z" {
+		if err := indexCompressedVcf(tmpOut, verbose); err != nil {
+			cleanupVcfTemp(tmpOut)
+			return "", err
+		}
+	}
+
+	if err := commitVcfOutput(tmpOut, outVCF); err != nil {
+		cleanupVcfTemp(tmpOut)
+		return "", err
+	}
 	return outVCF, nil
 }

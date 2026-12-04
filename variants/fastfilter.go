@@ -3,6 +3,7 @@ package variants
 import (
 	"bufio"
 	"bytes"
+	"compress/flate"
 	"compress/gzip"
 	"fmt"
 	"io"
@@ -99,6 +100,7 @@ func FilterVcfTo(opts Options, vcf, outVcf string) (string, error) {
 	}
 
 	stamp := filterStamp(cfg, profileKey, minGQ)
+	inStamp := filterInputStamp(vcf)
 
 	// ------------------------ reuse a valid, up-to-date filtered VCF ------------------------ //
 
@@ -109,10 +111,7 @@ func FilterVcfTo(opts Options, vcf, outVcf string) (string, error) {
 			return filteredVcf, nil
 		}
 		color.Yellow("Existing filtered VCF %s, re-filtering: %s\n\n", why, filteredVcf)
-		os.Remove(filteredVcf)
-		os.Remove(filteredVcf + ".tbi")
-		os.Remove(filteredVcf + ".csi")
-		os.Remove(filteredVcf + ".idx")
+		cleanupVcfTemp(filteredVcf)
 		os.Remove(rejectedVcf)
 	}
 
@@ -138,6 +137,7 @@ func FilterVcfTo(opts Options, vcf, outVcf string) (string, error) {
 		isDeepVariant: isDeepVariant,
 		minGQ:         minGQ,
 		stamp:         stamp,
+		inputStamp:    inStamp,
 		plainOut:      plainOut,
 	}
 	if err := f.run(br, filteredVcf, rejectedVcf); err != nil {
@@ -161,7 +161,21 @@ func trimVCFSuffix(vcf string) (string, error) {
 
 // filterStampKey names the header line FilterVcf writes into every VCF it
 // produces, recording the thresholds that produced it.
-const filterStampKey = "GenomeWhispererHardFilter"
+const (
+	filterStampKey      = "GenomeWhispererHardFilter"
+	filterInputStampKey = "GenomeWhispererHardFilterInput"
+)
+
+// filterInputStamp captures the input VCF's byte size and modification time so
+// staleFilteredVcf notices when an upstream merge rebuilt .all.vcf.gz (e.g.
+// adding a missing chromosome or repairing a gVCF) without changing sample names.
+func filterInputStamp(vcf string) string {
+	info, err := os.Stat(vcf)
+	if err != nil {
+		return ""
+	}
+	return fmt.Sprintf("size=%d,mtime=%d", info.Size(), info.ModTime().UnixNano())
+}
 
 // filterStamp renders a threshold set as one VCF header value. Nothing else in
 // a filtered VCF says how it was filtered, so this is what lets a later run
@@ -226,6 +240,16 @@ func staleFilteredVcf(opts Options, vcf, filteredVcf, stamp string) string {
 		return fmt.Sprintf("holds %d samples, %s now holds %d", len(have), filepath.Base(vcf), len(want))
 	}
 
+	if wantIn := filterInputStamp(vcf); wantIn != "" {
+		hadIn, inErr := vcfHeaderValue(filteredVcf, filterInputStampKey)
+		if inErr != nil {
+			return fmt.Sprintf("has an unreadable input stamp (%v)", inErr)
+		}
+		if hadIn != "" && hadIn != wantIn {
+			return fmt.Sprintf("was built from a previous version of %s (%s vs %s)", filepath.Base(vcf), hadIn, wantIn)
+		}
+	}
+
 	return ""
 }
 
@@ -233,7 +257,7 @@ func staleFilteredVcf(opts Options, vcf, filteredVcf, stamp string) string {
 // header, or "" when the header has none. It stops at #CHROM, so it never
 // touches the records.
 func vcfHeaderValue(vcf, key string) (string, error) {
-	in, cleanup, err := openVCF(vcf)
+	in, cleanup, err := openVCFHeader(vcf)
 	if err != nil {
 		return "", fmt.Errorf("open %q: %w", vcf, err)
 	}
@@ -261,7 +285,7 @@ func vcfHeaderValue(vcf, key string) (string, error) {
 }
 
 // openVCF opens a .vcf, .vcf.gz (bgzip or plain gzip) for streaming reads.
-// BGZF files are decompressed across multiple threads.
+// BGZF files are decompressed across a bounded worker pool.
 func openVCF(path string) (io.Reader, func(), error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -280,9 +304,9 @@ func openVCF(path string) (io.Reader, func(), error) {
 
 	switch {
 	case isBGZF:
-		threads := runtime.GOMAXPROCS(0)
-		if threads > 8 {
-			threads = 8
+		threads := max(1, runtime.GOMAXPROCS(0)/4)
+		if threads > 4 {
+			threads = 4
 		}
 		bz, err := bgzf.NewReader(f, threads)
 		if err != nil {
@@ -449,7 +473,7 @@ func detectFilterProfile(h *vcfHeader) filterProfile {
 
 func reportActiveFilters(p filterProfile, cfg utils.HardFilterConfig, isDeepVariant bool, minGQ int) {
 	if isDeepVariant {
-		color.Blue("Detected header caller: %s | active profile: DeepVariant (FILTER=PASS/., QUAL, any-sample GQ >= %d)", p.Caller, minGQ)
+		color.Blue("Detected header caller: %s | active profile: DeepVariant (FILTER=PASS/., QUAL, ALT-carrier GQ >= %d)", p.Caller, minGQ)
 		if !p.HasGQ {
 			color.Yellow("DeepVariant profile selected but FORMAT/GQ is not declared in the header; filtering on FILTER and QUAL.")
 		}
@@ -509,7 +533,31 @@ var dropReasonNames = [nDropReasons]string{
 	dropSOR:            "SOR above maximum",
 	dropMQRankSum:      "MQRankSum below minimum",
 	dropReadPosRankSum: "ReadPosRankSum below minimum",
-	dropDeepVariantGQ:  "DeepVariant: no sample reached min-GQ",
+	dropDeepVariantGQ:  "DeepVariant: no ALT-carrying sample reached min-GQ",
+}
+
+// dropReasonFilterTags maps each drop reason to the VCF FILTER tag stamped onto
+// rejected records in .lowqual.vcf.gz (empty means preserve the input FILTER).
+var dropReasonFilterTags = [nDropReasons]string{
+	dropQUAL:           "LowQUAL",
+	dropQD:             "LowQD",
+	dropMQ:             "LowMQ",
+	dropFS:             "HighFS",
+	dropSOR:            "HighSOR",
+	dropMQRankSum:      "LowMQRankSum",
+	dropReadPosRankSum: "LowReadPosRankSum",
+	dropDeepVariantGQ:  "LowGQ",
+}
+
+var lowqualFilterHeaderLines = []string{
+	`##FILTER=<ID=LowQUAL,Description="QUAL below minimum threshold">`,
+	`##FILTER=<ID=LowQD,Description="QD below minimum threshold">`,
+	`##FILTER=<ID=LowMQ,Description="MQ below minimum threshold">`,
+	`##FILTER=<ID=HighFS,Description="FS above maximum threshold">`,
+	`##FILTER=<ID=HighSOR,Description="SOR above maximum threshold">`,
+	`##FILTER=<ID=LowMQRankSum,Description="MQRankSum below minimum threshold">`,
+	`##FILTER=<ID=LowReadPosRankSum,Description="ReadPosRankSum below minimum threshold">`,
+	`##FILTER=<ID=LowGQ,Description="No variant-carrying sample reached minimum GQ">`,
 }
 
 type siteInfo struct {
@@ -668,8 +716,12 @@ func evalGATK(filterCol []byte, qual float64, hasQual bool, si *siteInfo, isSNP,
 
 // evalDeepVariant evaluates a record against the DeepVariant profile:
 // FILTER must be PASS/./empty, QUAL >= qualMin, and (when samples and FORMAT/GQ
-// are present) at least one sample must have GQ >= minGQ.
+// are present) at least one ALT-carrying sample must have GQ >= minGQ.
 func evalDeepVariant(filterCol []byte, qual float64, hasQual bool, isSNP, isIndel, isMNP bool, formatCol, samplesRest []byte, cfg utils.HardFilterConfig, minGQ int) dropReason {
+	return evalDeepVariantWithAlts(filterCol, qual, hasQual, isSNP, isIndel, isMNP, nil, formatCol, samplesRest, cfg, minGQ)
+}
+
+func evalDeepVariantWithAlts(filterCol []byte, qual float64, hasQual bool, isSNP, isIndel, isMNP bool, alts [][]byte, formatCol, samplesRest []byte, cfg utils.HardFilterConfig, minGQ int) dropReason {
 	if len(filterCol) > 0 && !bytes.Equal(filterCol, []byte("PASS")) && !bytes.Equal(filterCol, []byte(".")) {
 		return dropFilterField
 	}
@@ -692,7 +744,14 @@ func evalDeepVariant(filterCol []byte, qual float64, hasQual bool, isSNP, isInde
 		// No GQ subfield on this record: no sample can reach minGQ.
 		return dropDeepVariantGQ
 	}
-	if anySampleGQAtLeast(samplesRest, gqIdx, minGQ) {
+	gtIdx := findFormatKeyIndex(formatCol, "GT")
+	if gtIdx < 0 {
+		if anySampleGQAtLeast(samplesRest, gqIdx, minGQ) {
+			return dropNone
+		}
+		return dropDeepVariantGQ
+	}
+	if anyAltCarrierGQAtLeast(samplesRest, gtIdx, gqIdx, minGQ, alts) {
 		return dropNone
 	}
 	return dropDeepVariantGQ
@@ -716,8 +775,101 @@ func findFormatKeyIndex(format []byte, key string) int {
 	}
 }
 
+// extractSubfield returns the idx-th colon-delimited subfield of col, or nil.
+func extractSubfield(col []byte, idx int) []byte {
+	cur := col
+	for k := 0; k < idx; k++ {
+		c := bytes.IndexByte(cur, ':')
+		if c < 0 {
+			return nil
+		}
+		cur = cur[c+1:]
+	}
+	if len(cur) == 0 {
+		return nil
+	}
+	if c := bytes.IndexByte(cur, ':'); c >= 0 {
+		cur = cur[:c]
+	}
+	return cur
+}
+
+// gtCarriesVariantAlt reports whether a VCF GT subfield (e.g. "0/1", "1|2", "1")
+// carries at least one non-reference variant allele (ignoring ".", "0",
+// "<NON_REF>", and spanning deletions "*" when alts is supplied).
+func gtCarriesVariantAlt(gt []byte, alts [][]byte) bool {
+	for len(gt) > 0 {
+		sep := -1
+		for i, b := range gt {
+			if b == '/' || b == '|' {
+				sep = i
+				break
+			}
+		}
+		tok := gt
+		if sep >= 0 {
+			tok = gt[:sep]
+			gt = gt[sep+1:]
+		} else {
+			gt = nil
+		}
+		if len(tok) == 0 || (len(tok) == 1 && (tok[0] == '.' || tok[0] == '0')) {
+			continue
+		}
+		idx := 0
+		valid := true
+		for _, ch := range tok {
+			if ch < '0' || ch > '9' {
+				valid = false
+				break
+			}
+			idx = idx*10 + int(ch-'0')
+		}
+		if !valid || idx < 1 {
+			continue
+		}
+		if len(alts) == 0 {
+			return true
+		}
+		if idx-1 < len(alts) {
+			a := alts[idx-1]
+			if !isNonVariantAlt(a) && !(len(a) == 1 && a[0] == '*') {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// anyAltCarrierGQAtLeast scans tab-separated sample columns and returns true as
+// soon as any sample carrying a variant ALT allele has FORMAT/GQ >= minGQ.
+func anyAltCarrierGQAtLeast(samples []byte, gtIdx, gqIdx, minGQ int, alts [][]byte) bool {
+	for len(samples) > 0 {
+		tab := bytes.IndexByte(samples, '\t')
+		col := samples
+		if tab >= 0 {
+			col = samples[:tab]
+			samples = samples[tab+1:]
+		} else {
+			samples = nil
+		}
+		gt := extractSubfield(col, gtIdx)
+		if len(gt) == 0 || !gtCarriesVariantAlt(gt, alts) {
+			continue
+		}
+		gq := extractSubfield(col, gqIdx)
+		if len(gq) == 0 {
+			continue
+		}
+		if v, ok := parseGQInt(gq); ok && v >= minGQ {
+			return true
+		}
+	}
+	return false
+}
+
 // anySampleGQAtLeast scans tab-separated sample columns and returns true as
-// soon as any sample has FORMAT/GQ >= minGQ (short-circuiting on the first hit).
+// soon as any sample has FORMAT/GQ >= minGQ (fallback when FORMAT has no GT).
 func anySampleGQAtLeast(samples []byte, gqIdx, minGQ int) bool {
 	for len(samples) > 0 {
 		tab := bytes.IndexByte(samples, '\t')
@@ -728,21 +880,9 @@ func anySampleGQAtLeast(samples []byte, gqIdx, minGQ int) bool {
 		} else {
 			samples = nil
 		}
-		// Extract subfield gqIdx within col.
-		cur := col
-		for k := 0; k < gqIdx; k++ {
-			c := bytes.IndexByte(cur, ':')
-			if c < 0 {
-				cur = nil
-				break
-			}
-			cur = cur[c+1:]
-		}
+		cur := extractSubfield(col, gqIdx)
 		if len(cur) == 0 {
 			continue
-		}
-		if c := bytes.IndexByte(cur, ':'); c >= 0 {
-			cur = cur[:c]
 		}
 		if v, ok := parseGQInt(cur); ok && v >= minGQ {
 			return true
@@ -811,6 +951,7 @@ type fastFilterer struct {
 	isDeepVariant bool
 	minGQ         int
 	stamp         string
+	inputStamp    string
 	plainOut      bool
 }
 
@@ -919,7 +1060,7 @@ func (f *fastFilterer) processLine(line []byte, ws *workerState, res *batchResul
 		if hasFmt {
 			fmtCol = cols[8]
 		}
-		why = evalDeepVariant(cols[6], qual, hasQual, isSNP, isIndel, isMNP, fmtCol, samples, f.cfg, f.minGQ)
+		why = evalDeepVariantWithAlts(cols[6], qual, hasQual, isSNP, isIndel, isMNP, ws.alts, fmtCol, samples, f.cfg, f.minGQ)
 	} else {
 		si := parseSiteInfo(cols[7])
 		why = evalGATK(cols[6], qual, hasQual, &si, isSNP, isIndel, isMNP, f.cfg)
@@ -927,7 +1068,7 @@ func (f *fastFilterer) processLine(line []byte, ws *workerState, res *batchResul
 
 	if why != dropNone {
 		res.drops[why]++
-		res.rej = append(append(res.rej, line...), '\n')
+		res.rej = appendRejectedRecord(res.rej, line, cols, why)
 		return
 	}
 
@@ -961,19 +1102,55 @@ func readLineInto(br *bufio.Reader, arena []byte) ([]byte, int, error) {
 	}
 }
 
-func writeStampedHeader(w io.Writer, h *vcfHeader, stamp string) error {
+// appendRejectedRecord writes line to dst, stamping the failure tag into the
+// FILTER column (cols[6]) when why carries one.
+func appendRejectedRecord(dst, line []byte, cols [][]byte, why dropReason) []byte {
+	tag := dropReasonFilterTags[why]
+	if tag == "" {
+		return append(append(dst, line...), '\n')
+	}
+	filterStart := len(cols[0]) + len(cols[1]) + len(cols[2]) + len(cols[3]) + len(cols[4]) + len(cols[5]) + 6
+	filterEnd := filterStart + len(cols[6])
+	dst = append(dst, line[:filterStart]...)
+	cur := cols[6]
+	if len(cur) == 0 || bytes.Equal(cur, []byte("PASS")) || bytes.Equal(cur, []byte(".")) {
+		dst = append(dst, tag...)
+	} else {
+		dst = append(dst, cur...)
+		dst = append(dst, ';')
+		dst = append(dst, tag...)
+	}
+	dst = append(dst, line[filterEnd:]...)
+	return append(dst, '\n')
+}
+
+func writeStampedHeader(w io.Writer, h *vcfHeader, stamp, inputStamp string, extraMeta []string) error {
 	var b bytes.Buffer
 	stampPrefix := "##" + filterStampKey + "="
+	inStampPrefix := "##" + filterInputStampKey + "="
+	existing := make(map[string]bool, len(extraMeta))
 	for _, l := range h.Meta {
-		if strings.HasPrefix(l, stampPrefix) {
+		if strings.HasPrefix(l, stampPrefix) || strings.HasPrefix(l, inStampPrefix) {
 			continue
 		}
+		existing[l] = true
 		b.WriteString(l)
 		b.WriteByte('\n')
+	}
+	for _, extra := range extraMeta {
+		if !existing[extra] {
+			b.WriteString(extra)
+			b.WriteByte('\n')
+		}
 	}
 	if stamp != "" {
 		b.WriteString(stampPrefix)
 		b.WriteString(stamp)
+		b.WriteByte('\n')
+	}
+	if inputStamp != "" {
+		b.WriteString(inStampPrefix)
+		b.WriteString(inputStamp)
 		b.WriteByte('\n')
 	}
 	b.WriteString(h.ChromLine)
@@ -982,16 +1159,39 @@ func writeStampedHeader(w io.Writer, h *vcfHeader, stamp string) error {
 	return err
 }
 
-func (f *fastFilterer) run(br *bufio.Reader, filteredVcf, rejectedVcf string) error {
-	hfFile, err := os.Create(filteredVcf)
-	if err != nil {
-		return fmt.Errorf("create %q: %w", filteredVcf, err)
+func filterWorkerBudgets(procs int) (filterWorkers, passCompressWorkers, rejCompressWorkers int) {
+	if procs < 1 {
+		procs = 1
 	}
-	badFile, err := os.Create(rejectedVcf)
+	filterWorkers = max(1, procs/2)
+	passCompressWorkers = max(1, procs/2)
+	rejCompressWorkers = max(1, procs/4)
+	return filterWorkers, passCompressWorkers, rejCompressWorkers
+}
+
+func (f *fastFilterer) run(br *bufio.Reader, filteredVcf, rejectedVcf string) error {
+	tmpFiltered := tempGvcfPath(filteredVcf)
+	tmpRejected := tempGvcfPath(rejectedVcf)
+	cleanupVcfTemp(tmpFiltered)
+	cleanupVcfTemp(tmpRejected)
+
+	cleanupBoth := func() {
+		cleanupVcfTemp(tmpFiltered)
+		cleanupVcfTemp(tmpRejected)
+	}
+
+	hfFile, err := os.Create(tmpFiltered)
+	if err != nil {
+		return fmt.Errorf("create %q: %w", tmpFiltered, err)
+	}
+	badFile, err := os.Create(tmpRejected)
 	if err != nil {
 		hfFile.Close()
-		return fmt.Errorf("create %q: %w", rejectedVcf, err)
+		cleanupBoth()
+		return fmt.Errorf("create %q: %w", tmpRejected, err)
 	}
+
+	workers, passWorkers, rejWorkers := filterWorkerBudgets(runtime.GOMAXPROCS(0))
 
 	hfOut := bufio.NewWriterSize(hfFile, 1<<20)
 	badOut := bufio.NewWriterSize(badFile, 1<<20)
@@ -1000,10 +1200,12 @@ func (f *fastFilterer) run(br *bufio.Reader, filteredVcf, rejectedVcf string) er
 	if f.plainOut {
 		passWriter = hfOut
 	} else {
-		hfW = newBGZFWriter(hfOut, -1)
+		hfW = newBGZFWriterPool(hfOut, flate.DefaultCompression, passWorkers)
 		passWriter = hfW
 	}
-	badW := newBGZFWriter(badOut, -1)
+	// Rejected records are written with BestSpeed (level 1) and a smaller worker
+	// pool so CPU goes to the passing output rather than compressing discarded noise.
+	badW := newBGZFWriterPool(badOut, flate.BestSpeed, rejWorkers)
 
 	closeAll := func() error {
 		var e1 error
@@ -1023,16 +1225,17 @@ func (f *fastFilterer) run(br *bufio.Reader, filteredVcf, rejectedVcf string) er
 		return nil
 	}
 
-	if err := writeStampedHeader(passWriter, f.hdr, f.stamp); err != nil {
+	if err := writeStampedHeader(passWriter, f.hdr, f.stamp, f.inputStamp, nil); err != nil {
 		_ = closeAll()
+		cleanupBoth()
 		return err
 	}
-	if err := writeStampedHeader(badW, f.hdr, f.stamp); err != nil {
+	if err := writeStampedHeader(badW, f.hdr, f.stamp, f.inputStamp, lowqualFilterHeaderLines); err != nil {
 		_ = closeAll()
+		cleanupBoth()
 		return err
 	}
 
-	workers := runtime.GOMAXPROCS(0)
 	batches := make(chan *lineBatch, workers*2)
 	results := make(chan *batchResult, workers*2)
 	arenas := sync.Pool{New: func() any { return make([]byte, 0, filterBatchMaxBytes+(1<<16)) }}
@@ -1153,24 +1356,40 @@ func (f *fastFilterer) run(br *bufio.Reader, filteredVcf, rejectedVcf string) er
 
 	closeErr := closeAll()
 	if readErr != nil {
+		cleanupBoth()
 		return fmt.Errorf("reading variants: %w", readErr)
 	}
 	if closeErr != nil {
+		cleanupBoth()
 		return fmt.Errorf("writing filtered VCF: %w", closeErr)
 	}
 
 	if !f.plainOut {
 		if needCSI {
-			os.Remove(filteredVcf + ".tbi")
 			color.Yellow("Positions exceed 2^29 bp TBI limit; writing .csi index via tabix -C ...\n")
-			if out, err := exec.Command("tabix", "-f", "-C", "-p", "vcf", filteredVcf).CombinedOutput(); err != nil {
-				os.Remove(filteredVcf + ".csi")
+			if out, err := exec.Command("tabix", "-f", "-C", "-p", "vcf", tmpFiltered).CombinedOutput(); err != nil {
+				os.Remove(tmpFiltered + ".csi")
 				color.Yellow("CSI index not written: %v (%s)\n", err, strings.TrimSpace(string(out)))
 			}
-		} else if err := writeTabix(filteredVcf+".tbi", hfW, entries); err != nil {
-			os.Remove(filteredVcf + ".tbi")
+		} else if err := writeTabix(tmpFiltered+".tbi", hfW, entries); err != nil {
+			os.Remove(tmpFiltered + ".tbi")
 			color.Yellow("Tabix index not written: %v\n", err)
 		}
+	}
+
+	// Remove any stale companion indexes on the final destination (e.g. a .tbi
+	// from an earlier run before a >536.8 Mb chromosome switched it to .csi)
+	// before atomically renaming the new files into place.
+	for _, ext := range []string{".tbi", ".csi", ".idx"} {
+		_ = os.Remove(filteredVcf + ext)
+	}
+	if err := commitVcfOutput(tmpRejected, rejectedVcf); err != nil {
+		cleanupBoth()
+		return err
+	}
+	if err := commitVcfOutput(tmpFiltered, filteredVcf); err != nil {
+		cleanupBoth()
+		return err
 	}
 
 	color.Green("Kept %d of %d variants -> %s (rejected %d -> %s)\n", written, read, filteredVcf, read-written, rejectedVcf)

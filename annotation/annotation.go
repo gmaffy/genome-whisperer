@@ -3,9 +3,10 @@ package annotation
 import (
 	"bufio"
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
-	"regexp"
 	"time"
 
 	"github.com/gmaffy/genome-whisperer/utils"
@@ -28,145 +29,380 @@ type prgEntry struct {
 	eval         string
 }
 
-func checkSnpEffDB(db string) error {
-	getDbCmdStr := fmt.Sprintf(`snpEff databases | grep "%s" | awk '{print $1}'`, db)
-	getDbCmd := exec.Command("bash", "-c", getDbCmdStr)
+// configDeclaresDB reports whether snpEff.config declares "<db>.genome" and
+// returns the configured data directory (defaulting to <snpEffDir>/data).
+func inspectSnpEffConfig(snpEffDir, configPath, db string) (declared bool, dataDir string, err error) {
+	dataDir = filepath.Join(snpEffDir, "data")
+	f, err := os.Open(configPath)
+	if err != nil {
+		return false, dataDir, fmt.Errorf("opening snpEff config %s: %w", configPath, err)
+	}
+	defer f.Close()
 
-	var stdoutBuf bytes.Buffer
-	getDbCmd.Stdout = &stdoutBuf
-	getDbCmd.Stderr = os.Stderr
-
-	getDbErr := getDbCmd.Run()
-	if getDbErr != nil {
-		fmt.Printf("could not get database: %s\n", getDbErr)
-		if exitError, ok := getDbErr.(*exec.ExitError); ok {
-
-			if exitError.ExitCode() == 1 {
-				fmt.Printf("No database matching '%s' found by grep.\n", db)
-				return getDbErr
+	wantKey := db + ".genome"
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if idx := strings.IndexAny(line, ":="); idx >= 0 {
+			key := strings.TrimSpace(line[:idx])
+			val := strings.TrimSpace(line[idx+1:])
+			switch key {
+			case wantKey:
+				declared = true
+			case "data.dir", "data_dir":
+				if val != "" {
+					if strings.HasPrefix(val, "~/") {
+						if home, hErr := os.UserHomeDir(); hErr == nil {
+							val = filepath.Join(home, val[2:])
+						}
+					}
+					if !filepath.IsAbs(val) {
+						val = filepath.Join(snpEffDir, val)
+					}
+					dataDir = val
+				}
 			}
 		}
-		return getDbErr
-
 	}
-	output := stdoutBuf.String()
-	cleanedOutput := strings.TrimSpace(output)
+	if sErr := sc.Err(); sErr != nil {
+		return false, dataDir, fmt.Errorf("reading snpEff config %s: %w", configPath, sErr)
+	}
+	return declared, dataDir, nil
+}
 
-	if cleanedOutput == "" {
-		fmt.Printf("No database matching '%s' found in snpEff databases output.\n", db)
-		return fmt.Errorf("No database matching '%s' found in snpEff databases output.\n", db)
+// checkSnpEffDBWithConfig queries `snpEff -c <configPath> databases` without
+// shell interpolation and confirms an exact first-column match for db.
+func checkSnpEffDBWithConfig(configPath, db string) error {
+	args := []string{"databases"}
+	if configPath != "" {
+		args = []string{"-c", configPath, "databases"}
+	}
+	cmd := exec.Command("snpEff", args...)
+	var stdoutBuf, stderrBuf bytes.Buffer
+	cmd.Stdout = &stdoutBuf
+	cmd.Stderr = &stderrBuf
+
+	if err := cmd.Run(); err != nil {
+		errMsg := strings.TrimSpace(stderrBuf.String())
+		if errMsg != "" {
+			return fmt.Errorf("running snpEff databases: %w (%s)", err, errMsg)
+		}
+		return fmt.Errorf("running snpEff databases: %w", err)
 	}
 
-	matches := strings.Split(cleanedOutput, "\n")
-
-	for _, match := range matches {
-		trimmedMatch := strings.TrimSpace(match)
-		if trimmedMatch == db {
-			fmt.Printf("Database '%s' found in snpEff databases output.\n", db)
+	sc := bufio.NewScanner(&stdoutBuf)
+	for sc.Scan() {
+		fields := strings.Fields(sc.Text())
+		if len(fields) > 0 && fields[0] == db {
 			return nil
 		}
-
 	}
-	fmt.Printf("Here are some matches from installed databases:\n\n")
-	for _, match := range matches {
-		fmt.Printf("%s\n", match)
+	if err := sc.Err(); err != nil {
+		return fmt.Errorf("scanning snpEff databases output: %w", err)
 	}
-	fmt.Printf("\n")
-	return fmt.Errorf("Database '%s' not found in snpEff databases output.\n", db)
+	return fmt.Errorf("database %q not found in snpEff databases output", db)
+}
 
+// validateSnpEffDB verifies that db is both built on disk (snpEffectPredictor.bin
+// exists) and known to snpEff. Checking snpEffectPredictor.bin first catches
+// databases whose previous build failed after registering in snpEff.config, and
+// avoids starting a JVM at all for locally built custom databases.
+func validateSnpEffDB(snpEffDir, configPath, db string) error {
+	declared, dataDir, err := inspectSnpEffConfig(snpEffDir, configPath, db)
+	if err != nil {
+		return err
+	}
+
+	predictorPath := filepath.Join(dataDir, db, "snpEffectPredictor.bin")
+	built := dbIsBuilt(snpEffDir, db)
+	if !built {
+		if _, sErr := os.Stat(predictorPath); sErr == nil {
+			built = true
+		}
+	}
+	if !built {
+		if declared {
+			return fmt.Errorf("snpEff database %q is declared in %s but not built (missing %s); run CreateSnpEffDB first",
+				db, configPath, predictorPath)
+		}
+		return fmt.Errorf("snpEff database %q is not built (missing %s); build it with CreateSnpEffDB or download it with 'snpEff download %s'",
+			db, predictorPath, db)
+	}
+
+	if declared {
+		return nil
+	}
+	return checkSnpEffDBWithConfig(configPath, db)
+}
+
+func checkSnpEffDB(db string) error {
+	snpEffDir, configPath, err := snpEffPaths()
+	if err != nil {
+		return err
+	}
+	return validateSnpEffDB(snpEffDir, configPath, db)
 }
 
 func RunSnpEff(vcfs []string, db string, bsaseq bool) (error, []string, []string) {
-	// --------------------------------------------------- Get Config file ---------------------------------------- //
-	snEffPath, err := exec.LookPath("snpEff")
+	snpEffDir, configPath, err := snpEffPaths()
 	if err != nil {
-		return fmt.Errorf("snpEff not found: %w", err), []string{}, []string{}
+		return err, []string{}, []string{}
 	}
 
-	scriptsDir := filepath.Dir(snEffPath)
-	snpEffDir := filepath.Dir(scriptsDir)
-	configPath := filepath.Join(snpEffDir, "snpEff.config")
-
-	_, rErr := os.Stat(configPath)
-	if rErr != nil {
-		fmt.Printf("Tried to find snpEff config file at: %s. It does not exist\n\n", configPath)
-		return rErr, []string{}, []string{}
-	}
-	//fmt.Printf("snpEff config file found at %s\n", configPath)
-
-	// --------------------------------------------- Check if database exists --------------------------------------- //
 	fmt.Printf("Checking if database %s is installed ...\n\n", db)
-	dbErr := checkSnpEffDB(db)
-	if dbErr != nil {
-		fmt.Printf("No exact match for %s found in snpEff databases\n\n", db)
+	if dbErr := validateSnpEffDB(snpEffDir, configPath, db); dbErr != nil {
+		fmt.Printf("Database check failed for %s: %v\n\n", db, dbErr)
 		dbDir := filepath.Join(snpEffDir, "data")
-		dbs, dataErr := os.ReadDir(dbDir)
-		if dataErr != nil {
-			fmt.Printf("You have not installed any custom databases\n\n")
-			fmt.Printf("Please install a custom database or look for installed databases by running: snpEff databases\n\n")
-		} else {
-			fmt.Printf("Here are the databases you have installed yourself \n\n")
+		if dbs, dataErr := os.ReadDir(dbDir); dataErr == nil {
+			fmt.Printf("Locally present database directories:\n\n")
 			for _, dir := range dbs {
-
-				if dir.IsDir() {
-					fmt.Printf("%s\n", dir.Name())
+				if dir.IsDir() && dbIsBuilt(snpEffDir, dir.Name()) {
+					fmt.Printf("  %s\n", dir.Name())
 				}
 			}
 			fmt.Printf("\n")
-			fmt.Printf("Please install a custom database or look for installed databases by running: snpEff databases\n\n")
 		}
 		return dbErr, []string{}, []string{}
 	}
 	fmt.Printf("DATABASE FOUND: %s\n", db)
 
-	// ------------------------------------------------ Run SnpEff -------------------------------------------------- //
-	var tsvFiles []string
-	var vcfFiles []string
-	for _, vcf := range vcfs {
-		var snpEffVcf string
-		var snpEffTsv string
+	return runSnpEffWithConfig(vcfs, db, snpEffDir, configPath, bsaseq)
+}
 
-		if strings.HasSuffix(vcf, ".vcf.gz") {
-			snpEffVcf = strings.TrimSuffix(vcf, ".vcf.gz") + ".snpEff.vcf"
-			snpEffTsv = strings.TrimSuffix(vcf, ".vcf.gz") + ".snpEff.tsv"
-		} else if strings.HasSuffix(vcf, ".vcf") {
-			snpEffVcf = strings.TrimSuffix(vcf, ".vcf") + ".snpEff.vcf"
-			snpEffTsv = strings.TrimSuffix(vcf, ".vcf") + ".snpEff.tsv"
-		} else {
-			fmt.Println("vcf file must be in vcf or vcf.gz format")
-			return fmt.Errorf("vcf file must be in vcf or vcf.gz format"), []string{}, []string{}
-		}
+func buildSnpEffArgs(configPath, statsHtml, db, vcf string) []string {
+	return []string{
+		"-c", configPath,
+		"-stats", statsHtml,
+		"-noLog",
+		"-o", "gatk",
+		db,
+		vcf,
+	}
+}
 
-		snpEffCmdStr := fmt.Sprintf(`snpEff -c %s -v -o gatk %s %s > %s`, configPath, db, vcf, snpEffVcf)
-		fmt.Println(snpEffCmdStr)
-		err := utils.RunBashCmdVerbose(snpEffCmdStr)
-		if err != nil {
-			return err, []string{}, []string{}
+func snpEffEnvWithDefaultHeap(baseEnv []string, defaultHeapGB int) []string {
+	for _, kv := range baseEnv {
+		if (strings.HasPrefix(kv, "_JAVA_OPTIONS=") || strings.HasPrefix(kv, "JAVA_TOOL_OPTIONS=")) &&
+			strings.Contains(kv, "-Xmx") {
+			return baseEnv
 		}
+	}
+	if defaultHeapGB < 2 {
+		defaultHeapGB = 4
+	}
+	return append(append([]string(nil), baseEnv...), fmt.Sprintf("_JAVA_OPTIONS=-Xmx%dg", defaultHeapGB))
+}
 
-		fmt.Println("Converting vcf to table")
-		var vtCmdStr string
-		if bsaseq {
-			vtCmdStr = fmt.Sprintf(`gatk VariantsToTable -V %s -F CHROM -F POS -F REF -F ALT -F QUAL -F TYPE -GF GT -GF AD -GF DP -GF GQ -F EFF -O %s`, snpEffVcf, snpEffTsv)
-		} else {
-			vtCmdStr = fmt.Sprintf(`gatk VariantsToTable -V %s -F CHROM -F POS -F REF -F ALT -F QUAL -F TYPE -GF GT -F EFF -O %s`, snpEffVcf, snpEffTsv)
-		}
-		fmt.Println(vtCmdStr)
-		terr := utils.RunBashCmdVerbose(vtCmdStr)
-		if terr != nil {
-			return terr, []string{}, []string{}
-		}
+// annotationTableSchema is folded into every reuse fingerprint. Bump it whenever
+// the layout or content of .snpEff_EFF.tsv or _SUPER_VCF.tsv changes, so
+// outputs written by an older binary are regenerated instead of reused.
+const annotationTableSchema = "snpeff-eff-table/v3"
 
-		sErr, splitSnpEffTsv := splitEffColumns(snpEffTsv)
-		if sErr != nil {
-			return sErr, []string{}, []string{}
-		}
-		tsvFiles = append(tsvFiles, splitSnpEffTsv)
-		vcfFiles = append(vcfFiles, snpEffVcf)
+// fingerprintFile adds path's identity (name, size, mtime) to h. A missing
+// file is recorded as such so that creating it later changes the fingerprint.
+func fingerprintFile(h io.Writer, label, path string) {
+	if path == "" {
+		fmt.Fprintf(h, "%s\t-\n", label)
+		return
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		fmt.Fprintf(h, "%s\t%s\tmissing\n", label, path)
+		return
+	}
+	fmt.Fprintf(h, "%s\t%s\t%d\t%d\n", label, path, info.Size(), info.ModTime().UnixNano())
+}
 
+func snpEffRunFingerprint(vcf, snpEffDir, configPath, db string, bsaseq bool) (string, error) {
+	if _, err := os.Stat(vcf); err != nil {
+		return "", err
+	}
+	h := sha256.New()
+	fmt.Fprintf(h, "schema\t%s\n", annotationTableSchema)
+	fingerprintFile(h, "vcf", vcf)
+	fmt.Fprintf(h, "db\t%s\t%t\n", db, bsaseq)
+	fingerprintFile(h, "config", configPath)
+
+	_, dataDir, _ := inspectSnpEffConfig(snpEffDir, configPath, db)
+	for _, p := range []string{
+		filepath.Join(snpEffDir, "data", db, "snpEffectPredictor.bin"),
+		filepath.Join(dataDir, db, "snpEffectPredictor.bin"),
+	} {
+		if _, pErr := os.Stat(p); pErr == nil {
+			fingerprintFile(h, "pred", p)
+			break
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// superVcfFingerprint identifies the inputs of one _SUPER_VCF.tsv: the split
+// snpEff table plus the optional description and PRG BLAST sidecars.
+func superVcfFingerprint(effTsv, descPath, prgPath string) string {
+	h := sha256.New()
+	fmt.Fprintf(h, "schema\t%s\n", annotationTableSchema)
+	fingerprintFile(h, "eff", effTsv)
+	fingerprintFile(h, "desc", descPath)
+	fingerprintFile(h, "prg", prgPath)
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// markerMatches reports whether marker records wantFP and every output exists
+// and is non-empty.
+func markerMatches(marker, wantFP string, outputs ...string) bool {
+	if wantFP == "" {
+		return false
+	}
+	recorded, err := os.ReadFile(marker)
+	if err != nil || strings.TrimSpace(string(recorded)) != wantFP {
+		return false
+	}
+	for _, f := range outputs {
+		if info, sErr := os.Stat(f); sErr != nil || info.Size() == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func canReuseSnpEffOutputs(snpEffVcfGz, splitTsv, doneMarker, wantFP string) bool {
+	return markerMatches(doneMarker, wantFP, snpEffVcfGz, splitTsv)
+}
+
+// writeMarkerAtomic writes fp to marker via a temporary file and rename, so an
+// interrupted write never leaves a truncated marker that could match.
+func writeMarkerAtomic(marker, fp string) error {
+	tmp := marker + ".tmp"
+	if err := os.WriteFile(tmp, []byte(fp+"\n"), 0644); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, marker); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+// streamSnpEffOneFile runs snpEff on vcf and streams its stdout through a
+// single Go pass that writes both the bgzipped annotated VCF (snpEffVcfGz)
+// and the EFF-split table (splitTsv). No uncompressed VCF or raw-EFF table is
+// ever written to disk.
+func streamSnpEffOneFile(vcf, db, configPath, snpEffVcfGz, splitTsv, statsHtml string, bsaseq bool) error {
+	args := buildSnpEffArgs(configPath, statsHtml, db, vcf)
+	fmt.Printf("snpEff %s (streaming -> %s + %s)\n", strings.Join(args, " "), snpEffVcfGz, splitTsv)
+
+	cmd := exec.Command("snpEff", args...)
+	cmd.Env = snpEffEnvWithDefaultHeap(os.Environ(), 4)
+
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return fmt.Errorf("creating snpEff stdout pipe: %w", err)
+	}
+	var stderrBuf bytes.Buffer
+	cmd.Stderr = &stderrBuf
+
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("starting snpEff: %w", err)
 	}
 
+	commit, abort, streamErr := utils.StreamVCFToBGZFAndTable(
+		stdout,
+		snpEffVcfGz,
+		splitTsv,
+		utils.VariantsToTableOptions{
+			BSAseq:          bsaseq,
+			ShowBar:         true,
+			EFFExpand:       appendSplitEFF,
+			EFFExpandHeader: snpEffSplitHeaders,
+		},
+	)
+	if streamErr != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		errMsg := strings.TrimSpace(stderrBuf.String())
+		if errMsg != "" {
+			return fmt.Errorf("streaming snpEff output: %w (snpEff stderr: %s)", streamErr, errMsg)
+		}
+		return fmt.Errorf("streaming snpEff output: %w", streamErr)
+	}
+
+	if waitErr := cmd.Wait(); waitErr != nil {
+		abort()
+		errMsg := strings.TrimSpace(stderrBuf.String())
+		if errMsg != "" {
+			return fmt.Errorf("snpEff failed: %w: %s", waitErr, errMsg)
+		}
+		return fmt.Errorf("snpEff failed: %w", waitErr)
+	}
+
+	return commit(true, false)
+}
+
+// snpEffRun describes the per-input result of runSnpEffWithConfig.
+type snpEffRun struct {
+	SplitTsv string // <stem>.snpEff_EFF.tsv
+	VcfGz    string // <stem>.snpEff.vcf.gz
+	Reused   bool   // outputs were up to date and snpEff did not run
+}
+
+func runSnpEffWithConfig(vcfs []string, db, snpEffDir, configPath string, bsaseq bool) (error, []string, []string) {
+	runs, err := runSnpEffDetailed(vcfs, db, snpEffDir, configPath, bsaseq)
+	if err != nil {
+		return err, []string{}, []string{}
+	}
+	tsvFiles := make([]string, 0, len(runs))
+	vcfFiles := make([]string, 0, len(runs))
+	for _, r := range runs {
+		tsvFiles = append(tsvFiles, r.SplitTsv)
+		vcfFiles = append(vcfFiles, r.VcfGz)
+	}
 	return nil, tsvFiles, vcfFiles
+}
+
+func runSnpEffDetailed(vcfs []string, db, snpEffDir, configPath string, bsaseq bool) ([]snpEffRun, error) {
+	var runs []snpEffRun
+	for _, vcf := range vcfs {
+		var stem string
+		switch {
+		case strings.HasSuffix(vcf, ".vcf.gz"):
+			stem = strings.TrimSuffix(vcf, ".vcf.gz")
+		case strings.HasSuffix(vcf, ".vcf"):
+			stem = strings.TrimSuffix(vcf, ".vcf")
+		default:
+			return nil, fmt.Errorf("vcf file %q must be in vcf or vcf.gz format", vcf)
+		}
+
+		snpEffVcfGz := stem + ".snpEff.vcf.gz"
+		splitTsv := stem + ".snpEff_EFF.tsv"
+		statsHtml := stem + ".snpEff_summary.html"
+		doneMarker := stem + ".snpEff.done"
+
+		fp, fpErr := snpEffRunFingerprint(vcf, snpEffDir, configPath, db, bsaseq)
+		if fpErr == nil && canReuseSnpEffOutputs(snpEffVcfGz, splitTsv, doneMarker, fp) {
+			fmt.Printf("SnpEff outputs are up to date, reusing: %s and %s\n", snpEffVcfGz, splitTsv)
+			runs = append(runs, snpEffRun{SplitTsv: splitTsv, VcfGz: snpEffVcfGz, Reused: true})
+			continue
+		}
+		_ = os.Remove(doneMarker)
+
+		if err := streamSnpEffOneFile(vcf, db, configPath, snpEffVcfGz, splitTsv, statsHtml, bsaseq); err != nil {
+			return nil, err
+		}
+
+		if fpErr == nil {
+			if err := writeMarkerAtomic(doneMarker, fp); err != nil {
+				fmt.Printf("Warning: could not record snpEff reuse marker %s: %v\n", doneMarker, err)
+			}
+		}
+
+		runs = append(runs, snpEffRun{SplitTsv: splitTsv, VcfGz: snpEffVcfGz})
+	}
+	return runs, nil
 }
 
 type SnpEffEffect struct {
@@ -179,39 +415,148 @@ type SnpEffEffect struct {
 	TranscriptBiotype string
 	GeneCoding        string
 	TranscriptID      string
+	ExonRank          string
 	Errors            string
 	Warnings          string
 }
 
-func parseEffColumn(effColValue string) SnpEffEffect {
-	eff := SnpEffEffect{}
+// snpEffSplitHeaders names the columns that replace the raw EFF column in
+// <stem>.snpEff_EFF.tsv, in the order appendSplitEFF writes them.
+var snpEffSplitHeaders = []string{
+	"SNPEFF_EFFECT", "SNPEff_IMPACT", "SNPEFF_FUNCTIONAL_CLASS",
+	"SNPEFF_CODON_CHANGE", "SNPEFF_AMINO_ACID_CHANGE", "SNPEFF_GENE_NAME",
+	"SNPEFF_TRANSCRIPT_BIOTYPE", "SNPEFF_GENE_CODING",
+	"SNPEFF_TRANSCRIPT_ID", "SNPEFF_EXON_RANK", "ERRORS", "WARNINGS",
+}
 
-	matchEffect := regexp.MustCompile(`^([^(]+)`).FindStringSubmatch(effColValue)
-	if len(matchEffect) > 1 {
-		eff.Effect = strings.TrimSpace(matchEffect[1])
+// effFixedFields is the number of '|' fields snpEff always writes inside the
+// parentheses in GATK mode (Impact .. Exon_Rank).
+const effFixedFields = 9
+
+// effParts holds one parsed GATK-mode EFF value. All slices alias the input.
+type effParts struct {
+	missing bool
+	// fixed[0] is the effect name; fixed[1..9] are Impact, Functional_Class,
+	// Codon_Change, Amino_Acid_Change, Gene_Name, Transcript_BioType,
+	// Gene_Coding, Transcript_ID and Exon_Rank.
+	fixed [1 + effFixedFields][]byte
+	// errWarn is the optional trailing field: errors and warnings joined by '+'.
+	errWarn []byte
+}
+
+// isMissingEFF reports whether eff means "no annotation" (empty, "." or "NA").
+func isMissingEFF(eff []byte) bool {
+	eff = bytes.TrimSpace(eff)
+	return len(eff) == 0 || bytes.Equal(eff, []byte(".")) || bytes.Equal(eff, []byte("NA"))
+}
+
+// parseEFF splits one EFF value as written by `snpEff -o gatk`, which uses
+// EFF format version 2 and keeps a single (highest-impact) effect:
+//
+//	Effect(Impact|Functional_Class|Codon_Change|Amino_Acid_Change|Gene_Name|
+//	       Transcript_BioType|Gene_Coding|Transcript_ID|Exon_Rank[|Errors+Warnings])
+//
+// snpEff appends the last field only when non-empty, joining errors and then
+// warnings with '+'. If several comma-separated effects are present, only the
+// first is read. Fields are trimmed; absent fields are empty. No allocation.
+func parseEFF(eff []byte) (p effParts) {
+	if isMissingEFF(eff) {
+		p.missing = true
+		return p
 	}
-
-	var innerContent string
-	matchInside := regexp.MustCompile(`\(([^)]*)\)`).FindStringSubmatch(effColValue)
-	if len(matchInside) > 1 {
-		innerContent = matchInside[1]
+	if comma := bytes.IndexByte(eff, ','); comma >= 0 {
+		eff = eff[:comma]
 	}
-
-	parts := strings.Split(innerContent, "|")
-
-	fieldPointers := []*string{
-		&eff.Impact, &eff.FunctionalClass, &eff.CodonChange,
-		&eff.AminoAcidChange, &eff.GeneName, &eff.TranscriptBiotype,
-		&eff.GeneCoding, &eff.TranscriptID, &eff.Errors, &eff.Warnings,
+	open := bytes.IndexByte(eff, '(')
+	if open < 0 {
+		p.fixed[0] = bytes.TrimSpace(eff)
+		return p
 	}
-
-	for i, part := range parts {
-		if i < len(fieldPointers) {
-			*fieldPointers[i] = strings.TrimSpace(part)
+	p.fixed[0] = bytes.TrimSpace(eff[:open])
+	inner := eff[open+1:]
+	if end := bytes.LastIndexByte(inner, ')'); end >= 0 {
+		inner = inner[:end]
+	}
+	for i := 1; i <= effFixedFields; i++ {
+		bar := bytes.IndexByte(inner, '|')
+		if bar < 0 {
+			p.fixed[i] = bytes.TrimSpace(inner)
+			return p
 		}
+		p.fixed[i] = bytes.TrimSpace(inner[:bar])
+		inner = inner[bar+1:]
 	}
+	p.errWarn = bytes.TrimSpace(inner)
+	return p
+}
 
-	return eff
+// appendErrWarn appends the '+'-separated codes in ew whose kind matches
+// wantErrors (codes starting with "ERROR") to dst, joined by '+'.
+func appendErrWarn(dst, ew []byte, wantErrors bool) []byte {
+	first := true
+	for len(ew) > 0 {
+		tok := ew
+		if plus := bytes.IndexByte(ew, '+'); plus >= 0 {
+			tok, ew = ew[:plus], ew[plus+1:]
+		} else {
+			ew = nil
+		}
+		tok = bytes.TrimSpace(tok)
+		if len(tok) == 0 || bytes.HasPrefix(tok, []byte("ERROR")) != wantErrors {
+			continue
+		}
+		if !first {
+			dst = append(dst, '+')
+		}
+		dst = append(dst, tok...)
+		first = false
+	}
+	return dst
+}
+
+// appendSplitEFF appends the len(snpEffSplitHeaders) tab-separated columns for
+// eff to dst. A missing EFF becomes "NA" in every column. It is the
+// utils.VariantsToTableOptions.EFFExpand hook used when streaming snpEff output.
+func appendSplitEFF(dst, eff []byte) []byte {
+	p := parseEFF(eff)
+	if p.missing {
+		for i := range snpEffSplitHeaders {
+			if i > 0 {
+				dst = append(dst, '\t')
+			}
+			dst = append(dst, "NA"...)
+		}
+		return dst
+	}
+	for i, v := range p.fixed {
+		if i > 0 {
+			dst = append(dst, '\t')
+		}
+		dst = append(dst, v...)
+	}
+	dst = append(dst, '\t')
+	dst = appendErrWarn(dst, p.errWarn, true)
+	dst = append(dst, '\t')
+	dst = appendErrWarn(dst, p.errWarn, false)
+	return dst
+}
+
+func parseEffColumn(effColValue string) SnpEffEffect {
+	cols := strings.Split(string(appendSplitEFF(nil, []byte(effColValue))), "\t")
+	return SnpEffEffect{
+		Effect:            cols[0],
+		Impact:            cols[1],
+		FunctionalClass:   cols[2],
+		CodonChange:       cols[3],
+		AminoAcidChange:   cols[4],
+		GeneName:          cols[5],
+		TranscriptBiotype: cols[6],
+		GeneCoding:        cols[7],
+		TranscriptID:      cols[8],
+		ExonRank:          cols[9],
+		Errors:            cols[10],
+		Warnings:          cols[11],
+	}
 }
 
 func splitEffColumns(effFile string) (error, string) {
@@ -248,39 +593,36 @@ func splitEffColumns(effFile string) (error, string) {
 		return fmt.Errorf("EFF column not found in header: %s", headerLine), ""
 	}
 
-	snpEffNewHeaders := []string{
-		"SNPEFF_EFFECT", "SNPEff_IMPACT", "SNPEFF_FUNCTIONAL_CLASS",
-		"SNPEFF_CODON_CHANGE", "SNPEFF_AMINO_ACID_CHANGE", "SNPEFF_GENE_NAME",
-		"SNPEFF_TRANSCRIPT_BIOTYPE", "SNPEFF_GENE_CODING",
-		"SNPEFF_TRANSCRIPT_ID", "ERRORS", "WARNINGS",
-	}
+	newHeader := strings.Join(otherHeaders, "\t") + "\t" + strings.Join(snpEffSplitHeaders, "\t")
 
-	newHeader := strings.Join(otherHeaders, "\t") + "\t" + strings.Join(snpEffNewHeaders, "\t")
-
-	outputFileName := strings.Replace(effFile, ".tsv", "_EFF.tsv", 1)
-	if !strings.HasSuffix(effFile, ".tsv") {
-		outputFileName = effFile + "_EFF.tsv"
+	outputFileName := effFile + "_EFF.tsv"
+	if strings.HasSuffix(effFile, ".tsv") {
+		outputFileName = strings.TrimSuffix(effFile, ".tsv") + "_EFF.tsv"
 	}
+	tmpOutput := outputFileName + ".tmp"
+	_ = os.Remove(tmpOutput)
 
 	fmt.Printf("Writing to file: %s ...\n", outputFileName)
-	outputFile, err := os.Create(outputFileName)
+	outputFile, err := os.Create(tmpOutput)
 	if err != nil {
-		return fmt.Errorf("failed to create output file %s: %w", outputFileName, err), ""
+		return fmt.Errorf("failed to create output file %s: %w", tmpOutput, err), ""
 	}
 	closed := false
 	defer func() {
 		if !closed {
 			outputFile.Close()
+			_ = os.Remove(tmpOutput)
 		}
 	}()
 
-	writer := bufio.NewWriter(outputFile)
+	writer := bufio.NewWriterSize(outputFile, 1<<20)
 	_, err = writer.WriteString(newHeader + "\n")
 	if err != nil {
 		return fmt.Errorf("failed to write header to output file: %w", err), ""
 	}
 
 	lineNum := 1
+	var rowBuf []byte
 	for scanner.Scan() {
 		lineNum++
 		line := scanner.Text()
@@ -292,31 +634,17 @@ func splitEffColumns(effFile string) (error, string) {
 			continue
 		}
 
-		effColValue := fields[effColIndex]
-		snpEffData := parseEffColumn(effColValue)
-
-		var outputFields []string
+		rowBuf = rowBuf[:0]
 		for i, fieldVal := range fields {
 			if i != effColIndex { // Add all original fields except the "EFF" column
-				outputFields = append(outputFields, fieldVal)
+				rowBuf = append(rowBuf, fieldVal...)
+				rowBuf = append(rowBuf, '\t')
 			}
 		}
+		rowBuf = appendSplitEFF(rowBuf, []byte(fields[effColIndex]))
+		rowBuf = append(rowBuf, '\n')
 
-		outputFields = append(outputFields,
-			snpEffData.Effect,
-			snpEffData.Impact,
-			snpEffData.FunctionalClass,
-			snpEffData.CodonChange,
-			snpEffData.AminoAcidChange,
-			snpEffData.GeneName,
-			snpEffData.TranscriptBiotype,
-			snpEffData.GeneCoding,
-			snpEffData.TranscriptID,
-			snpEffData.Errors,
-			snpEffData.Warnings,
-		)
-
-		_, err = writer.WriteString(strings.Join(outputFields, "\t") + "\n")
+		_, err = writer.Write(rowBuf)
 		if err != nil {
 			return fmt.Errorf("failed to write line %d to output file: %w", lineNum, err), ""
 		}
@@ -331,7 +659,12 @@ func splitEffColumns(effFile string) (error, string) {
 	}
 	closed = true
 	if err := outputFile.Close(); err != nil {
+		_ = os.Remove(tmpOutput)
 		return fmt.Errorf("failed to close output file %s: %w", outputFileName, err), ""
+	}
+	if err := os.Rename(tmpOutput, outputFileName); err != nil {
+		_ = os.Remove(tmpOutput)
+		return fmt.Errorf("failed to rename %s to %s: %w", tmpOutput, outputFileName, err), ""
 	}
 	return nil, outputFileName
 }
@@ -396,23 +729,16 @@ func addDescriptionsToFile(variantFile, desc string, geneDesc map[string]string,
 			variantTsvFile = strings.TrimSuffix(variantFile, ".vcf.gz") + ".tsv"
 		}
 
-		var vtCmdStr string
-
-		if bsaseq {
-			vtCmdStr = fmt.Sprintf(
-				`gatk VariantsToTable -V %s -F CHROM -F POS -F REF -F ALT -F QUAL -F TYPE -GF GT -GF AD -GF DP -GF GQ -F EFF -O %s`,
-				variantFile, variantTsvFile)
-		} else {
-			vtCmdStr = fmt.Sprintf(
-				`gatk VariantsToTable -V %s -F CHROM -F POS -F REF -F ALT -F QUAL -F TYPE -GF GT -F EFF -O %s`,
-				variantFile, variantTsvFile)
-		}
-
-		if err := utils.RunBashCmdVerbose(vtCmdStr); err != nil {
+		if err := utils.VariantsToTableFile(variantFile, variantTsvFile, utils.VariantsToTableOptions{
+			BSAseq:  bsaseq,
+			EFFMode: utils.EFFAlways,
+			ShowBar: true,
+		}); err != nil {
 			return "", err
 		}
 
 		sErr, splitFile := splitEffColumns(variantTsvFile)
+		_ = os.Remove(variantTsvFile)
 		if sErr != nil {
 			return "", sErr
 		}
@@ -714,22 +1040,16 @@ func addPrgToFile(variantFile string, prgMap map[string]prgEntry, bsaseq bool) (
 			variantTsvFile = strings.TrimSuffix(variantFile, ".vcf.gz") + ".tsv"
 		}
 
-		var vtCmdStr string
-		if bsaseq {
-			vtCmdStr = fmt.Sprintf(
-				`gatk VariantsToTable -V %s -F CHROM -F POS -F REF -F ALT -F QUAL -F TYPE -GF GT -GF AD -GF DP -GF GQ -F EFF -O %s`,
-				variantFile, variantTsvFile)
-		} else {
-			vtCmdStr = fmt.Sprintf(
-				`gatk VariantsToTable -V %s -F CHROM -F POS -F REF -F ALT -F QUAL -F TYPE -GF GT -F EFF -O %s`,
-				variantFile, variantTsvFile)
-		}
-
-		if err := utils.RunBashCmdVerbose(vtCmdStr); err != nil {
+		if err := utils.VariantsToTableFile(variantFile, variantTsvFile, utils.VariantsToTableOptions{
+			BSAseq:  bsaseq,
+			EFFMode: utils.EFFAlways,
+			ShowBar: true,
+		}); err != nil {
 			return "", err
 		}
 
 		sErr, splitFile := splitEffColumns(variantTsvFile)
+		_ = os.Remove(variantTsvFile)
 		if sErr != nil {
 			return "", sErr
 		}
@@ -888,57 +1208,6 @@ func addPrgToFile(variantFile string, prgMap map[string]prgEntry, bsaseq bool) (
 	return outputFileName, nil
 }
 
-func inputDetection(variantFile string, bsaseq bool) (error, string, string) {
-	fmt.Println("Variants: ", variantFile)
-	// -------------------------------------------- Input detection ------------------------------------------- //
-	var snpEffTsv string
-	var outputFileName string
-	if strings.HasSuffix(variantFile, ".tsv") || strings.HasSuffix(variantFile, ".txt") {
-		fmt.Printf("Processing tsv file: %s\n\n", variantFile)
-		snpEffTsv = variantFile
-		outputFileName = strings.TrimSuffix(strings.TrimSuffix(variantFile, ".tsv"), ".txt") + "_SUPER_VCF.tsv"
-
-	} else if strings.HasSuffix(variantFile, ".vcf") || strings.HasSuffix(variantFile, ".vcf.gz") {
-		fmt.Printf("Processing vcf file: %s\n\n", variantFile)
-		fmt.Println("Converting VCF to table ...")
-
-		var variantTsvFile string
-		if strings.HasSuffix(variantFile, ".vcf") {
-			variantTsvFile = strings.TrimSuffix(variantFile, ".vcf") + ".tsv"
-		} else {
-			variantTsvFile = strings.TrimSuffix(variantFile, ".vcf.gz") + ".tsv"
-		}
-
-		var vtCmdStr string
-		if bsaseq {
-			vtCmdStr = fmt.Sprintf(
-				`gatk VariantsToTable -V %s -F CHROM -F POS -F REF -F ALT -F QUAL -F TYPE -GF GT -GF AD -GF DP -GF GQ -F EFF -O %s`,
-				variantFile, variantTsvFile)
-		} else {
-			vtCmdStr = fmt.Sprintf(
-				`gatk VariantsToTable -V %s -F CHROM -F POS -F REF -F ALT -F QUAL -F TYPE -GF GT -F EFF -O %s`,
-				variantFile, variantTsvFile)
-		}
-
-		if err := utils.RunBashCmdVerbose(vtCmdStr); err != nil {
-			return err, "", ""
-		}
-
-		sErr, splitFile := splitEffColumns(variantTsvFile)
-		if sErr != nil {
-			return sErr, "", ""
-		}
-
-		snpEffTsv = splitFile
-		outputFileName = strings.TrimSuffix(splitFile, ".tsv") + "_SUPER_VCF.tsv"
-
-	} else {
-		return fmt.Errorf("invalid variant file format: %s", variantFile), "", ""
-	}
-
-	return nil, snpEffTsv, outputFileName
-}
-
 // readGeneDescriptions reads a gene_id<TAB>description file.
 func readGeneDescriptions(desc string) (map[string]string, error) {
 	descFile, err := os.Open(desc)
@@ -964,30 +1233,128 @@ func readGeneDescriptions(desc string) (map[string]string, error) {
 	return geneDesc, nil
 }
 
-// ValidateSuperVcfInputs checks that the snpEff database is available and that
-// any supplied description or PRG BLAST files can be opened and parsed. Call
-// this before a long-running pipeline so bad annotation inputs fail fast.
-func ValidateSuperVcfInputs(db, desc, prgBlastFile string) error {
+// SuperVcfInputs holds preflight-validated annotation inputs so
+// CreateSuperVcfWithInputs can reuse already-parsed sidecars and resolved
+// snpEff paths without repeating JVM/file checks after variant calling.
+type SuperVcfInputs struct {
+	DB         string
+	SnpEffDir  string
+	ConfigPath string
+	GeneDesc   map[string]string
+	PrgMap     map[string]prgEntry
+	// DescPath and PrgPath are the sidecar files GeneDesc and PrgMap were read
+	// from ("" when not supplied); they feed the SuperVCF reuse fingerprint.
+	DescPath string
+	PrgPath  string
+}
+
+// PrepareSuperVcfInputs validates the snpEff database (both declared and built
+// on disk) and parses any optional description or PRG BLAST files once up front.
+func PrepareSuperVcfInputs(db, desc, prgBlastFile string) (*SuperVcfInputs, error) {
+	db = strings.TrimSpace(db)
 	if db == "" {
-		return fmt.Errorf("a snpEff database is required: pass --database")
+		return nil, fmt.Errorf("a snpEff database is required: pass --database")
 	}
+
+	var geneDesc map[string]string
 	if desc != "" {
-		if _, err := readGeneDescriptions(desc); err != nil {
-			return err
+		var err error
+		geneDesc, err = readGeneDescriptions(desc)
+		if err != nil {
+			return nil, err
 		}
 	}
+
+	var prgMap map[string]prgEntry
 	if prgBlastFile != "" {
-		if _, err := readPrgBlastFile(prgBlastFile); err != nil {
-			return err
+		var err error
+		prgMap, err = readPrgBlastFile(prgBlastFile)
+		if err != nil {
+			return nil, err
 		}
 	}
-	if _, _, err := snpEffPaths(); err != nil {
-		return err
+
+	snpEffDir, configPath, err := snpEffPaths()
+	if err != nil {
+		return nil, err
 	}
-	if err := checkSnpEffDB(db); err != nil {
-		return err
+	if err := validateSnpEffDB(snpEffDir, configPath, db); err != nil {
+		return nil, err
 	}
-	return nil
+
+	return &SuperVcfInputs{
+		DB:         db,
+		SnpEffDir:  snpEffDir,
+		ConfigPath: configPath,
+		GeneDesc:   geneDesc,
+		PrgMap:     prgMap,
+		DescPath:   desc,
+		PrgPath:    prgBlastFile,
+	}, nil
+}
+
+// ValidateSuperVcfInputs checks that the snpEff database is built and available
+// and that any supplied description or PRG BLAST files can be opened and parsed.
+// Call this (or PrepareSuperVcfInputs) before a long-running pipeline so bad
+// annotation inputs fail fast.
+func ValidateSuperVcfInputs(db, desc, prgBlastFile string) error {
+	_, err := PrepareSuperVcfInputs(db, desc, prgBlastFile)
+	return err
+}
+
+// CreateSuperVcfWithInputs runs snpEff and enriches the resulting variant tables
+// using inputs already validated and parsed by PrepareSuperVcfInputs.
+func CreateSuperVcfWithInputs(variants []string, bsaseq bool, inputs *SuperVcfInputs) ([]string, error) {
+	if inputs == nil {
+		return nil, fmt.Errorf("annotation inputs must not be nil")
+	}
+	fmt.Println("Variants: ", variants)
+
+	if inputs.GeneDesc == nil {
+		fmt.Print("No --gene-description-tsv given: skipping gene descriptions (Description column will be NA)\n\n")
+	} else {
+		fmt.Printf("Using %d preloaded gene descriptions\n-------------------------------------------------\n\n", len(inputs.GeneDesc))
+	}
+
+	if inputs.PrgMap == nil {
+		fmt.Print("No --prg given: skipping PRG hits (PRG columns will be 0)\n\n")
+	} else {
+		fmt.Printf("Using %d preloaded PRG entries\n-------------------------------------------------\n\n", len(inputs.PrgMap))
+	}
+
+	// =============================================== Run SnpEff =================================================== //
+	fmt.Println("Running SnpEff ...")
+	runs, err := runSnpEffDetailed(variants, inputs.DB, inputs.SnpEffDir, inputs.ConfigPath, bsaseq)
+	if err != nil {
+		fmt.Printf("SnpEff failed with error: %s\n...", err)
+		return nil, err
+	}
+
+	//============================================== Adding Desc and PRGs =========================================== //
+	var prgTsvFiles []string
+	for _, run := range runs {
+		outputFileName := superVcfOutputName(run.SplitTsv)
+		marker := outputFileName + ".done"
+		fp := superVcfFingerprint(run.SplitTsv, inputs.DescPath, inputs.PrgPath)
+		if run.Reused && markerMatches(marker, fp, outputFileName) {
+			fmt.Printf("Super VCF is up to date, reusing: %s\n", outputFileName)
+			prgTsvFiles = append(prgTsvFiles, outputFileName)
+			continue
+		}
+		_ = os.Remove(marker)
+
+		outputFileName, err := annotateSuperVcfFile(run.SplitTsv, inputs.GeneDesc, inputs.PrgMap)
+		if err != nil {
+			return nil, err
+		}
+		if err := writeMarkerAtomic(marker, fp); err != nil {
+			fmt.Printf("Warning: could not record Super VCF reuse marker %s: %v\n", marker, err)
+		}
+		prgTsvFiles = append(prgTsvFiles, outputFileName)
+		fmt.Printf("\nCreated: %s\n", outputFileName)
+	}
+
+	return prgTsvFiles, nil
 }
 
 // CreateSuperVcf runs snpEff on the variants and adds PRG hits (when
@@ -995,63 +1362,25 @@ func ValidateSuperVcfInputs(db, desc, prgBlastFile string) error {
 // When either optional file is omitted, its columns are still written (so the
 // table layout never changes) using default placeholder values.
 func CreateSuperVcf(variants []string, db string, bsaseq bool, desc string, prgBlastFile string) (error, []string) {
-	fmt.Println("Variants: ", variants)
-
-	// Both sidecar files are optional. When given, read and validate them before
-	// snpEff runs so a bad path or format fails fast instead of after the slow step.
-	var geneDesc map[string]string
-	if desc == "" {
-		fmt.Print("No --gene-description-tsv given: skipping gene descriptions (Description column will be NA)\n\n")
-	} else {
-		fmt.Printf("Reading description file: %s ...............................\n", desc)
-		var dErr error
-		geneDesc, dErr = readGeneDescriptions(desc)
-		if dErr != nil {
-			return dErr, nil
-		}
-		fmt.Printf("Loaded %d gene descriptions\n-------------------------------------------------\n\n", len(geneDesc))
-	}
-
-	var prgMap map[string]prgEntry
-	if prgBlastFile == "" {
-		fmt.Print("No --prg given: skipping PRG hits (PRG columns will be 0)\n\n")
-	} else {
-		fmt.Printf("Reading PRG blast file: %s ...............................\n", prgBlastFile)
-		var pErr error
-		prgMap, pErr = readPrgBlastFile(prgBlastFile)
-		if pErr != nil {
-			return pErr, nil
-		}
-		fmt.Printf("Loaded %d PRG entries\n-------------------------------------------------\n\n", len(prgMap))
-	}
-
-	// =============================================== Run SnpEff =================================================== //
-	fmt.Println("Running SnpEff ...")
-	err, snpEffTsvFiles, _ := RunSnpEff(variants, db, bsaseq)
-
+	inputs, err := PrepareSuperVcfInputs(db, desc, prgBlastFile)
 	if err != nil {
-		fmt.Printf("SnpEff failed with error: %s\n...", err)
+		return err, nil
+	}
+	out, err := CreateSuperVcfWithInputs(variants, bsaseq, inputs)
+	if err != nil {
 		return err, []string{}
 	}
+	return nil, out
+}
 
-	//============================================== Adding Desc and PRGs =========================================== //
-
-	var prgTsvFiles []string
-
-	for _, snpEffTsvFile := range snpEffTsvFiles {
-		outputFileName, err := annotateSuperVcfFile(snpEffTsvFile, geneDesc, prgMap)
-		if err != nil {
-			return err, nil
-		}
-		prgTsvFiles = append(prgTsvFiles, outputFileName)
-		fmt.Printf("\nCreated: %s\n", outputFileName)
-	}
-
-	return nil, prgTsvFiles
+// superVcfOutputName maps <stem>.snpEff_EFF.tsv to
+// <stem>.snpEff_EFF_SUPER_VCF.tsv (warehouse.SuffixSuperTsv).
+func superVcfOutputName(snpEffTsvFile string) string {
+	return strings.TrimSuffix(strings.TrimSuffix(snpEffTsvFile, ".tsv"), ".txt") + "_SUPER_VCF.tsv"
 }
 
 func annotateSuperVcfFile(snpEffTsvFile string, geneDesc map[string]string, prgMap map[string]prgEntry) (string, error) {
-	outputFileName := strings.TrimSuffix(strings.TrimSuffix(snpEffTsvFile, ".tsv"), ".txt") + "_SUPER_VCF.tsv"
+	outputFileName := superVcfOutputName(snpEffTsvFile)
 	snpEffTsv, err := os.Open(snpEffTsvFile)
 	if err != nil {
 		return "", fmt.Errorf("failed to open %s: %w", snpEffTsvFile, err)
@@ -1179,7 +1508,10 @@ func annotateSuperVcfFile(snpEffTsvFile string, geneDesc map[string]string, prgM
 
 	// ----------------------------------------------- Write output ------------------------------------------- //
 
-	out, err := os.Create(outputFileName)
+	tmpOutput := outputFileName + ".tmp"
+	_ = os.Remove(tmpOutput)
+
+	out, err := os.Create(tmpOutput)
 	if err != nil {
 		return "", err
 	}
@@ -1187,10 +1519,11 @@ func annotateSuperVcfFile(snpEffTsvFile string, geneDesc map[string]string, prgM
 	defer func() {
 		if !closed {
 			out.Close()
+			_ = os.Remove(tmpOutput)
 		}
 	}()
 
-	writer := bufio.NewWriter(out)
+	writer := bufio.NewWriterSize(out, 1<<20)
 
 	if _, err := writer.WriteString(headerLine + "\tPercIdent\tQLEN/MATCH_LEN\tEval\tDescription\n"); err != nil {
 		return "", fmt.Errorf("writing header to %s: %w", outputFileName, err)
@@ -1232,7 +1565,12 @@ func annotateSuperVcfFile(snpEffTsvFile string, geneDesc map[string]string, prgM
 	}
 	closed = true
 	if err := out.Close(); err != nil {
+		_ = os.Remove(tmpOutput)
 		return "", fmt.Errorf("closing %s: %w", outputFileName, err)
+	}
+	if err := os.Rename(tmpOutput, outputFileName); err != nil {
+		_ = os.Remove(tmpOutput)
+		return "", fmt.Errorf("renaming %s to %s: %w", tmpOutput, outputFileName, err)
 	}
 
 	return outputFileName, nil

@@ -78,8 +78,7 @@ func inspectJointDir(l dirListing, volume, crop, reference, tag, caller, merger,
 		case strings.HasSuffix(name, SuffixSnpEffTsv):
 			set.HasSnpEffTsv = true
 			continue
-		case strings.HasSuffix(name, SuffixSnpEffVcf):
-			// Never compressed and never indexed by the pipeline.
+		case strings.HasSuffix(name, SuffixSnpEffVcfGz), strings.HasSuffix(name, SuffixSnpEffVcf):
 			set.HasSnpEffVcf = true
 			continue
 		case strings.HasSuffix(name, ".all"+SuffixHardFilt):

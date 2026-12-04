@@ -24,7 +24,7 @@ Files: [variants/createGvcfs.go](variants/createGvcfs.go), [variants/mergeGVCFs.
 - **Biological Correctness (8.5/10):** Follows GATK Best Practices (`HaplotypeCaller -ERC GVCF` → `GenomicsDBImport` → `GenotypeGVCFs`) and DeepVariant + GLnexus properly; avoids BQSR on long reads (`*lr`), promotes `MT`/`Pltd`, enforces reference-dictionary contig order (`dictOrderViolation` + `bcftools sort`), and verifies full sample-set coverage via `ExpectedSamples`.
   - *Gaps:* Always diploid (no ploidy setting for polyploid crops or haploid `MT`/`Pltd`); hardcodes a top-21-by-length chromosome split ([variants/createGvcfs.go](variants/createGvcfs.go#L920)); `CreateSuperVcf` lacks `--bqsr` so short-read RGMD-only cohorts cannot run in `--data-dir` mode.
 - **Code Cleanness (8.0/10):** Clear architecture, strong comments, solid unit tests (`discover_test.go`, `merge_test.go`, `dictorder_test.go`, `paths_test.go`). Minor warts: unquoted `fmt.Sprintf` shell commands, and `docker run` omits `--rm` / `--user` ([variants/createGvcfs.go](variants/createGvcfs.go#L1002)).
-- **Accuracy (8.5/10):** Strong integrity and resume logic (gVCF validation, SHA-256 `gdbFingerprint`, sample-name verification). *Caveat:* if a chromosome group fails to merge, `MergeGvcfs` warns and still concatenates an **incomplete** cohort VCF ([variants/mergeGVCFs.go](variants/mergeGVCFs.go#L823-L826)).
+- **Accuracy (8.5/10):** Strong integrity and resume logic (gVCF validation, SHA-256 `gdbFingerprint`, sample-name verification). *Caveat:* if a chromosome group fails to merge, `MergeGvcfs` warns and still concatenates an **incomplete** cohort VCF ([variants/mergeGVCFs.go](variants/mergeGVCFs.go#L823-L826)). Under `CreateSuperVcf` this partial VCF is then annotated and reported as success — see Addendum A1; this caveat arguably warrants a lower score than 8.5.
 - **Speed (8.0/10):** Good CPU/RAM budgeting (`mergeJobs` reads `/proc/meminfo`, clamps JVM heaps via `gatkMergeHeaps`, uses `LocalWorkDir` for GenomicsDB/GLnexus random I/O, skips valid outputs). *Drag:* `HaplotypeCaller` doesn't pass `--native-pair-hmm-threads`, `gatk MergeVcfs` is single-threaded Java (much slower than `bcftools concat --naive`), and GLnexus writes `.bcf` to `JointVcfDir` (potentially NAS).
 
 ---
@@ -98,3 +98,45 @@ Replacing `gatk VariantsToTable` + `splitEffColumns` + `annotateSuperVcfFile` wi
 1. Eliminate the `allRows [][]string` OOM risk (**O(1) RAM**),
 2. Cut runtime of Stages 3–6 by **10–50×** (no JVM `VariantsToTable`, no per-row regex, no 3× intermediate uncompressed TSV copies), and
 3. Fix the remaining Stage 4–6 biological bugs (`Exon_Rank`, `Eval="NA"`, `QLEN/MATCH_LEN`, best-hit PRG, max-overlap column selection) in one clean implementation.
+
+---
+
+## Addendum: Follow-up Review (2026-12-04)
+
+Findings from a second pass over the current code that the sections above do not cover. Functions are referenced by name rather than line number, since line numbers drift with every edit.
+
+### A1. Incomplete merge is annotated silently (High)
+- `MergeGvcfs` (`variants/mergeGVCFs.go`) only prints a yellow warning when some chromosome groups fail to merge (`N of M chromosome group(s) merged`), then concatenates the survivors.
+- `CreateSuperVcf` has no way to see this: `RunPipeline` returns a non-empty path and `nil`, so the partial VCF is annotated and the run ends with `Super VCF(s) created`. In an end-to-end command the warning is buried under hours of logs.
+- **Fix:** make a partial merge an error (or return a sentinel / add a strict option on `RunPipeline` that `CreateSuperVcf` enables).
+
+### A2. Fix 1.1 (fail-fast preflight) is only partial
+- `ValidateSuperVcfInputs` calls `checkSnpEffDB`, which only confirms the database name appears in `snpEff databases` output — i.e. it is *declared in `snpEff.config`*.
+- A database whose build failed leaves its config entry behind (exactly the case described in the `dbIsBuilt` comment in `annotation/createSnpEffDb.go`), so it passes preflight and `snpEff` fails only after variant calling and filtering are done.
+- **Fix:** call `dbIsBuilt(snpEffDir, db)` (same package; `snpEffPaths()` already returns `snpEffDir`) in `ValidateSuperVcfInputs`.
+
+### A3. Zero-overlap hard failure is another late failure
+- `annotateSuperVcfFile` errors with `no overlap between variant gene/transcript IDs and PRG QseqID` (or description IDs) only after `snpEff`, `VariantsToTable`, and `splitEffColumns` have completed. Preflight cannot catch it today.
+- Besides the max-overlap / empty-key issue in Stage 5, zero overlap is legitimate for small or targeted VCFs and should warn and write `NA`, not fail.
+- **Optional fix:** in preflight, compare sidecar IDs against the snpEff database's gene/transcript list (or the GFF used to build it) so a genuine ID-format mismatch fails before variant calling.
+
+### A4. `--merger` still unvalidated for `--caller gatk` (3.2 remains open)
+- `createSuperVcfDeps` only checks the merger inside the `deepvariant` branch. `--caller gatk --merger glnexs` passes preflight and fails in `MergeGvcfs` after all gVCFs are created. Caller/merger are also still compared case-sensitively.
+
+### A5. Duplicate work and duplicated snpEff path logic
+- `checkSnpEffDB` (a JVM start running `snpEff databases`) runs twice per run: once in `ValidateSuperVcfInputs`, again in `RunSnpEff`.
+- `RunSnpEff` derives `snpEff.config` inline instead of calling `snpEffPaths()`, so the symlink fix from 4.3 (`filepath.EvalSymlinks`) would need to be applied in two places.
+- PRG and description files are each parsed twice (preflight, then `CreateSuperVcf`). Cheap, but the parsed maps could be returned from preflight and reused.
+
+### A6. Log message encodes the `Eval="0"` bug
+- `CreateSuperVcf` prints `No --prg given: skipping PRG hits (PRG columns will be 0)`. Update it together with the Stage 5 `Eval` → `NA` fix.
+
+### A7. Exon_Rank fix needs a real fixture
+- The Stage 4 `Exon_Rank` offset analysis matches the GATK-compatible `EFF` layout (9 pipe-separated fields, last = exon), but confirm against one real `snpEff -o gatk` output line before changing `parseEffColumn`, and commit that line as a test fixture so the column mapping is pinned.
+
+### A8. Status of the companion audit (`create_supervcf.md`)
+- Items 1.1–1.4 are implemented (1.1 partially — see A2), and `annotation/annotation_test.go` now exists, but `create_supervcf.md` still lists them as open and states there are zero unit tests. Its line numbers have also drifted. Consider merging both audits into one list with a Status column (Fixed / Partial / Open).
+
+### Release note
+Stage 5 fixes (`Eval`/PRG `NA`, `QLEN/MATCH_LEN`, best hit, overlap selection) and the Stage 4 `Exon_Rank` fix all change `_SUPER_VCF.tsv` column contents. Ship them together so downstream consumers see a single format change.
+

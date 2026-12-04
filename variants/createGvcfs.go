@@ -68,10 +68,11 @@ type Options struct {
 	// "$HOME/.genome-whisperer/merge-work" (see absRoots).
 	LocalWorkDir string
 
-	NoBqsr           bool // data-dir mode: use the rgmd bam/cram instead of bqsr
-	Verbose          bool
-	Quick            bool
-	SkipVerification bool
+	NoBqsr             bool // data-dir mode: use the rgmd bam/cram instead of bqsr
+	StrictCompleteness bool // fail rather than warn when any sample/chromosome task or merge is incomplete
+	Verbose            bool
+	Quick              bool
+	SkipVerification   bool
 }
 
 // absRoots resolves DataDir, OutDir and RefFasta to absolute paths. Every stage
@@ -612,6 +613,7 @@ func CreateGvcfs(opts Options) (map[string][]string, int, error) {
 	if maxParallel < 1 {
 		maxParallel = 1
 	}
+	gatkHeapGB := gatkCallerHeapGB(availableMemGB(), maxParallel)
 	color.Cyan("Machine has %d cores. %d threads per job -> max %d parallel jobs\n\n",
 		totalCores, opts.Threads, maxParallel)
 
@@ -707,7 +709,7 @@ func CreateGvcfs(opts Options) (map[string][]string, int, error) {
 
 				var cErr error
 				if caller == "gatk" {
-					_, cErr = CreateGvcfGATK(j.sample.Cram, opts.RefFasta, j.seqs, theGVCF, opts.GatkLogLevel, opts.Verbose)
+					_, cErr = createGvcfGATKWithResources(j.sample.Cram, opts.RefFasta, j.seqs, theGVCF, opts.GatkLogLevel, opts.Verbose, opts.Threads, gatkHeapGB)
 				} else {
 					_, cErr = CreateGvcfDV(j.sample.Cram, opts.RefFasta, j.seqs, theGVCF, opts.DVVer, modelType, opts.Verbose, opts.Threads)
 				}
@@ -776,7 +778,36 @@ func CreateGvcfs(opts Options) (map[string][]string, int, error) {
 	if len(gvcfs) == 0 {
 		return nil, 0, fmt.Errorf("no gVCFs were produced (%d task(s) failed)", len(failedTasks))
 	}
+	if opts.StrictCompleteness {
+		if err := checkGvcfCompleteness(chroms, contigs, gvcfs, len(samples), failedTasks); err != nil {
+			return nil, 0, err
+		}
+	}
 	return gvcfs, len(samples), nil
+}
+
+// checkGvcfCompleteness verifies that every expected chromosome group produced
+// a full cohort of gVCFs and that no calling task failed.
+func checkGvcfCompleteness(chroms, contigs []SeqInfo, gvcfs map[string][]string, sampleCount int, failedTasks []FailedTask) error {
+	if len(failedTasks) > 0 {
+		f := failedTasks[0]
+		return fmt.Errorf("%d gVCF task(s) failed (first: sample %s, chrom %s: %w)",
+			len(failedTasks), f.Sample, f.Chrom, f.Reason)
+	}
+	var incomplete []string
+	for _, c := range chroms {
+		if len(gvcfs[c.ID]) != sampleCount {
+			incomplete = append(incomplete, fmt.Sprintf("%s (%d/%d)", c.ID, len(gvcfs[c.ID]), sampleCount))
+		}
+	}
+	if len(contigs) > 0 && len(gvcfs["contigs"]) != sampleCount {
+		incomplete = append(incomplete, fmt.Sprintf("contigs (%d/%d)", len(gvcfs["contigs"]), sampleCount))
+	}
+	if len(incomplete) > 0 {
+		return fmt.Errorf("incomplete gVCF cohort across %d chromosome group(s): %s",
+			len(incomplete), strings.Join(incomplete, ", "))
+	}
+	return nil
 }
 
 // ---------------------------------------------------------------------------
@@ -937,29 +968,149 @@ func getChromsAndContigs(dictFilePath string) ([]SeqInfo, []SeqInfo, error) {
 	return chroms, contigs, nil
 }
 
+// gatkCallerHeapGB sizes each HaplotypeCaller worker's JVM heap from available
+// system RAM and worker concurrency, leaving ~25% headroom for native PairHMM
+// buffers, metaspace and OS page cache.
+func gatkCallerHeapGB(availMemGB, maxParallel int) int {
+	if maxParallel < 1 {
+		maxParallel = 1
+	}
+	if availMemGB <= 0 {
+		return 4
+	}
+	share := availMemGB / maxParallel
+	return clampGB(share*3/4, 2, 12)
+}
+
+func tempGvcfPath(finalPath string) string {
+	switch {
+	case strings.HasSuffix(finalPath, ".g.vcf.gz"):
+		return strings.TrimSuffix(finalPath, ".g.vcf.gz") + ".tmp.g.vcf.gz"
+	case strings.HasSuffix(finalPath, ".vcf.gz"):
+		return strings.TrimSuffix(finalPath, ".vcf.gz") + ".tmp.vcf.gz"
+	default:
+		return finalPath + ".tmp"
+	}
+}
+
+func cleanupVcfTemp(tmpPath string) {
+	for _, ext := range []string{"", ".tbi", ".csi", ".idx"} {
+		_ = os.Remove(tmpPath + ext)
+	}
+}
+
+func commitVcfOutput(tmpPath, finalPath string) error {
+	for _, ext := range []string{".tbi", ".csi", ".idx"} {
+		if _, err := os.Stat(tmpPath + ext); err == nil {
+			if rErr := os.Rename(tmpPath+ext, finalPath+ext); rErr != nil {
+				return fmt.Errorf("renaming index %s to %s: %w", tmpPath+ext, finalPath+ext, rErr)
+			}
+		}
+	}
+	if err := os.Rename(tmpPath, finalPath); err != nil {
+		return fmt.Errorf("renaming %s to %s: %w", tmpPath, finalPath, err)
+	}
+	return nil
+}
+
+func buildHaplotypeCallerArgs(bam, refFile, regionArg, outGVCF, gatkLogLevel, tmpDir string, pairHmmThreads, heapGB int) []string {
+	if pairHmmThreads < 1 {
+		pairHmmThreads = 1
+	}
+	if heapGB < 2 {
+		heapGB = 4
+	}
+	javaOpts := fmt.Sprintf("-Xmx%dg -XX:ParallelGCThreads=2", heapGB)
+	return []string{
+		"--java-options", javaOpts,
+		"HaplotypeCaller",
+		"-R", refFile,
+		"-I", bam,
+		"-L", regionArg,
+		"-O", outGVCF,
+		"-ERC", "GVCF",
+		"--native-pair-hmm-threads", strconv.Itoa(pairHmmThreads),
+		"--verbosity", gatkLogLevel,
+		"--tmp-dir", tmpDir,
+	}
+}
+
 func CreateGvcfGATK(bam string, refFile string, chroms []SeqInfo, theGVCF string, gatkLogLevel string, verbose bool) (string, error) {
+	return createGvcfGATKWithResources(bam, refFile, chroms, theGVCF, gatkLogLevel, verbose, 4, 4)
+}
+
+func createGvcfGATKWithResources(bam string, refFile string, chroms []SeqInfo, theGVCF string, gatkLogLevel string, verbose bool, pairHmmThreads, heapGB int) (string, error) {
+	tmpDir := utils.WorkTmpDir(theGVCF)
 	var regionArg string
 	if len(chroms) == 1 {
 		regionArg = chroms[0].ID
 	} else {
-		f, err := os.CreateTemp(utils.WorkTmpDir(theGVCF), "gatk_intervals_contigs_*.list")
+		f, err := os.CreateTemp(tmpDir, "gatk_intervals_contigs_*.list")
 		if err != nil {
 			return "", fmt.Errorf("creating GATK interval list: %w", err)
 		}
-		defer os.Remove(f.Name())
-		defer f.Close()
+		intervalPath := f.Name()
+		defer os.Remove(intervalPath)
 		for _, c := range chroms {
-			fmt.Fprintln(f, c.ID)
+			if _, wErr := fmt.Fprintln(f, c.ID); wErr != nil {
+				f.Close()
+				return "", fmt.Errorf("writing GATK interval list: %w", wErr)
+			}
 		}
-		regionArg = f.Name()
+		if cErr := f.Close(); cErr != nil {
+			return "", fmt.Errorf("closing GATK interval list: %w", cErr)
+		}
+		regionArg = intervalPath
 	}
 
-	hapCmdStr := fmt.Sprintf(
-		`gatk HaplotypeCaller -R %s -I %s -L %s -O %s -ERC GVCF --verbosity %s --tmp-dir %s`,
-		refFile, bam, regionArg, theGVCF, gatkLogLevel, utils.WorkTmpDir(theGVCF),
+	tmpGVCF := tempGvcfPath(theGVCF)
+	cleanupVcfTemp(tmpGVCF)
+
+	args := buildHaplotypeCallerArgs(bam, refFile, regionArg, tmpGVCF, gatkLogLevel, tmpDir, pairHmmThreads, heapGB)
+	utils.Printf("\ngatk %s\n\n", strings.Join(args, " "))
+	if err := utils.RunExec(verbose, "gatk", args...); err != nil {
+		cleanupVcfTemp(tmpGVCF)
+		return "", err
+	}
+	if err := commitVcfOutput(tmpGVCF, theGVCF); err != nil {
+		cleanupVcfTemp(tmpGVCF)
+		return "", err
+	}
+	return theGVCF, nil
+}
+
+func buildDeepVariantDockerArgs(bamDir, bamName, refDir, refName, gvcfDir, dvVer, modelType, regions, vcfName, gvcfName, intermediateName, userSpec string, threadsPerJob int) []string {
+	if threadsPerJob < 1 {
+		threadsPerJob = 1
+	}
+	args := []string{"run", "--rm"}
+	if userSpec != "" {
+		args = append(args, "--user", userSpec)
+	}
+	args = append(args,
+		"-v", bamDir+":/bam",
+		"-v", refDir+":/ref",
+		"-v", gvcfDir+":/output",
+		"google/deepvariant:"+dvVer,
+		"/opt/deepvariant/bin/run_deepvariant",
+		"--model_type="+modelType,
+		"--ref=/ref/"+refName,
+		"--reads=/bam/"+bamName,
+		"--regions", regions,
+		"--output_vcf=/output/"+vcfName,
+		"--output_gvcf=/output/"+gvcfName,
+		fmt.Sprintf("--num_shards=%d", threadsPerJob),
+		"--intermediate_results_dir", "/output/"+intermediateName,
 	)
-	utils.Printf("\n%s\n\n", hapCmdStr)
-	return theGVCF, utils.RunCmd(hapCmdStr, verbose)
+	return args
+}
+
+func currentDockerUserSpec() string {
+	uid, gid := os.Getuid(), os.Getgid()
+	if uid < 0 || gid < 0 {
+		return ""
+	}
+	return fmt.Sprintf("%d:%d", uid, gid)
 }
 
 func CreateGvcfDV(bam string, refFile string, chroms []SeqInfo, theGVCF string, dvVer string, modelType string, verbose bool, threadsPerJob int) (string, error) {
@@ -968,9 +1119,14 @@ func CreateGvcfDV(bam string, refFile string, chroms []SeqInfo, theGVCF string, 
 	bamName := filepath.Base(bam)
 	refDir := filepath.Dir(refFile)
 	refName := filepath.Base(refFile)
-	gvcfName := filepath.Base(theGVCF)
 	gvcfDir := filepath.Dir(theGVCF)
-	vcfName := strings.Replace(gvcfName, ".g.vcf.gz", ".vcf.gz", 1)
+	vcfPath := strings.TrimSuffix(theGVCF, ".g.vcf.gz") + ".vcf.gz"
+
+	tmpGVCF := tempGvcfPath(theGVCF)
+	tmpVCF := tempGvcfPath(vcfPath)
+	cleanupVcfTemp(tmpGVCF)
+	cleanupVcfTemp(tmpVCF)
+
 	if len(chroms) == 1 {
 		regions = chroms[0].ID
 	} else {
@@ -978,12 +1134,18 @@ func CreateGvcfDV(bam string, refFile string, chroms []SeqInfo, theGVCF string, 
 		if err != nil {
 			return "", fmt.Errorf("creating DeepVariant interval list: %w", err)
 		}
-		defer os.Remove(f.Name())
-		defer f.Close()
+		bedPath := f.Name()
+		defer os.Remove(bedPath)
 		for _, c := range chroms {
-			fmt.Fprintf(f, "%s\t0\t%d\n", c.ID, c.Len)
+			if _, wErr := fmt.Fprintf(f, "%s\t0\t%d\n", c.ID, c.Len); wErr != nil {
+				f.Close()
+				return "", fmt.Errorf("writing DeepVariant interval list: %w", wErr)
+			}
 		}
-		regions = "/output/" + filepath.Base(f.Name()) // BED lives in gvcfDir, mounted as /output
+		if cErr := f.Close(); cErr != nil {
+			return "", fmt.Errorf("closing DeepVariant interval list: %w", cErr)
+		}
+		regions = "/output/" + filepath.Base(bedPath) // BED lives in gvcfDir, mounted as /output
 	}
 
 	safeRegion := strings.NewReplacer(string(os.PathSeparator), "_", ".", "_").Replace(regions)
@@ -998,19 +1160,16 @@ func CreateGvcfDV(bam string, refFile string, chroms []SeqInfo, theGVCF string, 
 		}
 	}
 
-	dvCmdStr := fmt.Sprintf(
-		`docker run -v "%s":/bam -v "%s":/ref -v "%s":/output google/deepvariant:%s `+
-			`/opt/deepvariant/bin/run_deepvariant --model_type=%s --ref=/ref/%s --reads=/bam/%s `+
-			`--regions "%s" --output_vcf=/output/%s --output_gvcf=/output/%s `+
-			`--num_shards=%d --intermediate_results_dir /output/%s`,
-		bamDir, refDir, gvcfDir, dvVer,
-		modelType, refName, bamName,
-		regions, vcfName, gvcfName,
-		threadsPerJob, intermediateName,
+	args := buildDeepVariantDockerArgs(
+		bamDir, bamName, refDir, refName, gvcfDir, dvVer, modelType, regions,
+		filepath.Base(tmpVCF), filepath.Base(tmpGVCF), intermediateName,
+		currentDockerUserSpec(), threadsPerJob,
 	)
 
-	//fmt.Printf("\n%s\n\n", dvCmdStr)
-	if err := utils.RunCmd(dvCmdStr, verbose); err != nil {
+	if err := utils.RunExec(verbose, "docker", args...); err != nil {
+		cleanupVcfTemp(tmpGVCF)
+		cleanupVcfTemp(tmpVCF)
+		_ = os.RemoveAll(intermediatePath)
 		return "", err
 	}
 
@@ -1019,6 +1178,18 @@ func CreateGvcfDV(bam string, refFile string, chroms []SeqInfo, theGVCF string, 
 	// same gvcf directory are not disturbed.
 	if rErr := os.RemoveAll(intermediatePath); rErr != nil {
 		color.Yellow("removing DeepVariant intermediate directory %s: %v\n", intermediatePath, rErr)
+	}
+
+	if _, sErr := os.Stat(tmpVCF); sErr == nil {
+		if err := commitVcfOutput(tmpVCF, vcfPath); err != nil {
+			cleanupVcfTemp(tmpGVCF)
+			cleanupVcfTemp(tmpVCF)
+			return "", err
+		}
+	}
+	if err := commitVcfOutput(tmpGVCF, theGVCF); err != nil {
+		cleanupVcfTemp(tmpGVCF)
+		return "", err
 	}
 
 	return theGVCF, nil

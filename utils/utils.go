@@ -2,6 +2,7 @@ package utils
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"hash/fnv"
@@ -456,53 +457,154 @@ func PrepareFasta(ref, aligner string, verbose bool) error {
 	return nil
 }
 
-func ValidateGvcf(vcf string, verbose bool, quick bool) error {
-	// Which index belongs beside a VCF is decided by the VCF: a bgzipped one
-	// carries the .tbi bcftools writes, an uncompressed one the Tribble .idx
-	// GATK writes. On a reference with contigs past the BAI ceiling only the
-	// second can be built at all.
-	compressed := strings.HasSuffix(strings.ToLower(vcf), ".gz")
-	if quick {
-		indexes := []string{vcf + ".idx"}
-		if compressed {
-			indexes = []string{vcf + ".tbi", vcf + ".csi"}
-		} else if strings.HasSuffix(strings.ToLower(vcf), ".bcf") {
-			indexes = []string{vcf + ".csi"}
+// limitedBuffer retains up to max bytes written to it while always reporting a
+// full write to the caller, so a noisy child process's stderr pipe cannot block
+// or grow heap memory without bound.
+type limitedBuffer struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (l *limitedBuffer) Write(p []byte) (int, error) {
+	origLen := len(p)
+	if l.max <= 0 {
+		return origLen, nil
+	}
+	rem := l.max - l.buf.Len()
+	if rem > 0 {
+		if len(p) > rem {
+			p = p[:rem]
 		}
-		for _, index := range indexes {
-			if _, err := os.Stat(index); err == nil {
-				return runValidation(verbose, "bcftools", "view", "-h", vcf)
-			}
+		_, _ = l.buf.Write(p)
+	}
+	return origLen, nil
+}
+
+func (l *limitedBuffer) String() string { return l.buf.String() }
+
+// RunExec executes program directly with args (no shell interpolation). When
+// verbose is true, stdout and stderr stream through LogWriter() so active
+// progress bars remain intact; when verbose is false, stdout is discarded and a
+// bounded stderr excerpt is attached if the command fails.
+func RunExec(verbose bool, program string, args ...string) error {
+	cmd := exec.Command(program, args...)
+	if verbose {
+		out := LogWriter()
+		defer out.Close()
+		cmd.Stdout = out
+		cmd.Stderr = out
+		if err := cmd.Run(); err != nil {
+			Printf("CMD error: %v\n", err)
+			return err
 		}
-		return fmt.Errorf("variant index missing for %s", vcf)
+		return nil
 	}
 
-	// The thorough check rebuilds the index, which bcftools can only do for a
-	// bgzipped file; for the rest, reading every record end to end is the
-	// equivalent test of whether the file is whole.
-	if compressed {
-		return runValidation(verbose, "bcftools", "index", "--tbi", "--force", vcf)
+	stderr := &limitedBuffer{max: 64 << 10}
+	cmd.Stdout = io.Discard
+	cmd.Stderr = stderr
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg != "" {
+			Printf("CMD error: %v (%s)\n", err, msg)
+			return fmt.Errorf("%s: %w: %s", program, err, msg)
+		}
+		Printf("CMD error: %v\n", err)
+		return fmt.Errorf("%s: %w", program, err)
 	}
-	return runValidation(verbose, "bcftools", "view", vcf)
+	return nil
+}
+
+func ValidateGvcf(vcf string, verbose bool, quick bool) error {
+	// Which index belongs beside a VCF is decided by the VCF: a bgzipped one
+	// carries .tbi (or .csi past 2^29 bp), a BCF carries .csi, and an
+	// uncompressed VCF carries the Tribble .idx GATK writes.
+	lower := strings.ToLower(vcf)
+	compressed := strings.HasSuffix(lower, ".gz")
+	isBcf := strings.HasSuffix(lower, ".bcf")
+
+	indexes := []string{vcf + ".idx"}
+	if compressed {
+		indexes = []string{vcf + ".tbi", vcf + ".csi"}
+	} else if isBcf {
+		indexes = []string{vcf + ".csi"}
+	}
+
+	hasIndex := false
+	for _, index := range indexes {
+		if _, err := os.Stat(index); err == nil {
+			hasIndex = true
+			break
+		}
+	}
+
+	if quick {
+		if !hasIndex {
+			return fmt.Errorf("variant index missing for %s", vcf)
+		}
+		return runValidation(verbose, "bcftools", "view", "-h", vcf)
+	}
+
+	// Deep check: when an index already exists, verify both the index and every
+	// record stream without rewriting the index file on disk (preserving mtimes,
+	// read-only warehouse compatibility, and .csi indexes on >536.8 Mb contigs).
+	if compressed {
+		if hasIndex {
+			if err := runValidation(verbose, "bcftools", "index", "-s", vcf); err != nil {
+				return err
+			}
+			return runValidation(verbose, "bcftools", "view", "-u", vcf)
+		}
+		// Unindexed .vcf.gz: build .tbi, falling back to .csi past 2^29 bp.
+		if err := runValidation(verbose, "bcftools", "index", "--tbi", vcf); err != nil {
+			if csiErr := runValidation(verbose, "bcftools", "index", "--csi", vcf); csiErr != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if isBcf && hasIndex {
+		if err := runValidation(verbose, "bcftools", "index", "-s", vcf); err != nil {
+			return err
+		}
+	}
+	return runValidation(verbose, "bcftools", "view", "-u", vcf)
 }
 
 func ValidateBam(bam string, ref string, verbose bool, quick bool) error {
-	if quick {
-		return runValidation(verbose, "samtools", "quickcheck", bam)
+	// quickcheck verifies header + BGZF/CRAM EOF block in <1 ms; samtools view
+	// alone treats a missing EOF block as a warning rather than a non-zero exit.
+	if err := runValidation(verbose, "samtools", "quickcheck", bam); err != nil {
+		return err
 	}
-	return runValidation(verbose, "samtools", "view", "-T", ref, "-h", bam)
+	if quick {
+		return nil
+	}
+	// -c decodes every alignment block (and CRAM reference slice against -T)
+	// without formatting tens of gigabytes of ASCII SAM to stdout.
+	if ref != "" {
+		return runValidation(verbose, "samtools", "view", "-T", ref, "-c", bam)
+	}
+	return runValidation(verbose, "samtools", "view", "-c", bam)
 }
 
-// runValidation executes a validation tool without shell interpolation, so
-// filenames discovered during a scan are always treated as data, never code.
+// runValidation executes a validation tool without shell interpolation and
+// discards stdout while bounding stderr, so deep scans of multi-GB BAM/VCF
+// files never buffer gigabytes of output in Go heap memory.
 func runValidation(verbose bool, program string, args ...string) error {
 	if verbose {
 		Printf("\n-------------------------------------------------------------------\n%s %s\n------------------------------------------------------------------\n\n", program, strings.Join(args, " "))
 	}
 	cmd := exec.Command(program, args...)
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("%s %s: %w: %s", program, strings.Join(args, " "), err, strings.TrimSpace(string(output)))
+	stderr := &limitedBuffer{max: 64 << 10}
+	cmd.Stdout = io.Discard
+	cmd.Stderr = stderr
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg != "" {
+			return fmt.Errorf("%s %s: %w: %s", program, strings.Join(args, " "), err, msg)
+		}
+		return fmt.Errorf("%s %s: %w", program, strings.Join(args, " "), err)
 	}
 	return nil
 }

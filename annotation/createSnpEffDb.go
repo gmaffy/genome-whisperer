@@ -14,18 +14,39 @@ import (
 )
 
 // snpEffPaths locates the snpEff install from the snpEff launcher on PATH and
-// returns the install root and its config file.
+// returns the install root and its config file. Symlinks are followed so
+// wrapper links (e.g. Bioconda/Homebrew bin/snpEff -> ../share/snpeff/snpEff)
+// resolve to the real installation whether snpEff.config sits beside the
+// launcher or one directory above scripts/snpEff.
 func snpEffPaths() (snpEffDir, configPath string, err error) {
 	snpEffPath, err := exec.LookPath("snpEff")
 	if err != nil {
 		return "", "", fmt.Errorf("snpEff not found on PATH: %w", err)
 	}
-	snpEffDir = filepath.Dir(filepath.Dir(snpEffPath))
-	configPath = filepath.Join(snpEffDir, "snpEff.config")
-	if _, sErr := os.Stat(configPath); sErr != nil {
-		return "", "", fmt.Errorf("snpEff config not found at %s: %w", configPath, sErr)
+	return resolveSnpEffPaths(snpEffPath)
+}
+
+func resolveSnpEffPaths(snpEffPath string) (snpEffDir, configPath string, err error) {
+	candidates := []string{snpEffPath}
+	if resolved, rErr := filepath.EvalSymlinks(snpEffPath); rErr == nil && resolved != snpEffPath {
+		candidates = append([]string{resolved}, candidates...)
 	}
-	return snpEffDir, configPath, nil
+	var tried []string
+	seen := make(map[string]bool)
+	for _, p := range candidates {
+		for _, dir := range []string{filepath.Dir(p), filepath.Dir(filepath.Dir(p))} {
+			cfg := filepath.Join(dir, "snpEff.config")
+			if seen[cfg] {
+				continue
+			}
+			seen[cfg] = true
+			if info, sErr := os.Stat(cfg); sErr == nil && !info.IsDir() {
+				return dir, cfg, nil
+			}
+			tried = append(tried, cfg)
+		}
+	}
+	return "", "", fmt.Errorf("snpEff config not found (checked %s)", strings.Join(tried, ", "))
 }
 
 // dbIsBuilt reports whether a database has actually been built, rather than

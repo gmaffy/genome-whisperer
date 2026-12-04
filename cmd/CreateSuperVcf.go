@@ -5,6 +5,7 @@ package cmd
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/gmaffy/genome-whisperer/annotation"
 	"github.com/gmaffy/genome-whisperer/utils"
@@ -13,6 +14,15 @@ import (
 	"github.com/fatih/color"
 	"github.com/spf13/cobra"
 )
+
+type superVcfRunConfig struct {
+	opts   variants.Options
+	db     string
+	bsaseq bool
+	desc   string
+	prg    string
+	deps   []string
+}
 
 // CreateSuperVcfCmd runs the whole variant calling pipeline and then annotates
 // the result. It lives in cmd rather than in variants because composing the two
@@ -29,8 +39,9 @@ var CreateSuperVcfCmd = &cobra.Command{
         - Takes input from the standard data directory (--data-dir), a config file
           (--config) or explicit bam paths (--bam)
 
-Hard filtering uses the default thresholds for the chosen caller. Use
-VariantCalling followed by VariantAnnotation if you need to tune them.`,
+Hard filtering uses the default thresholds for the chosen caller (with optional
+--light-filtering or --min-gq). Use VariantCalling followed by VariantAnnotation
+if you need to tune individual SNP/INDEL annotation cutoffs.`,
 	Example: `  genome-whisperer CreateSuperVcf --data-dir /data --species squash --ref-version v1.1 \
       --genomes-dir /genomes --database squash_v1.1 --prg SQUASHV1.1_PRG_TOP_HITS.txt
 
@@ -39,82 +50,26 @@ VariantCalling followed by VariantAnnotation if you need to tune them.`,
       --database squash_v1.1 --prg SQUASHV1.1_PRG_TOP_HITS.txt \
       --gene-description-tsv desc.tsv --bsaseq`,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		opts, err := variantOptions(cmd)
+		rc, err := parseCreateSuperVcfFlags(cmd)
 		if err != nil {
 			return err
 		}
-
-		db, err := cmd.Flags().GetString("database")
-		if err != nil {
-			return err
-		}
-		if db == "" {
-			return fmt.Errorf("a snpEff database is required: pass --database")
-		}
-
-		bsaseq, err := cmd.Flags().GetBool("bsaseq")
-		if err != nil {
-			return err
-		}
-		desc, err := cmd.Flags().GetString("gene-description-tsv")
-		if err != nil {
-			return err
-		}
-		prg, err := cmd.Flags().GetString("prg")
-		if err != nil {
-			return err
-		}
-
-		// A config file supplies whatever was not given on the command line.
-		configFile, err := cmd.Flags().GetString("config")
-		if err != nil {
-			return err
-		}
-		if configFile != "" {
-			cfg, cErr := utils.ReadConfig(configFile)
-			if cErr != nil {
-				return fmt.Errorf("reading config %s: %w", configFile, cErr)
-			}
-			if opts.RefFasta == "" {
-				opts.RefFasta = cfg.Reference
-			}
-			if opts.OutDir == "" {
-				opts.OutDir = cfg.OutputDir
-			}
-			if opts.Species == "" {
-				opts.Species = cfg.Species
-			}
-			if len(opts.Bams) == 0 {
-				opts.Bams = cfg.Bams
-			}
-		}
-
-		// Default thresholds; this command does not expose the individual knobs.
-		opts.HardFilter = utils.HardFilterConfig{
-			SNP_QD_Min: 2.0, SNP_QUAL_Min: 30.0, SNP_SOR_Max: 3.0, SNP_FS_Max: 60.0,
-			SNP_MQ_Min: 40.0, SNP_MQRankSum_Min: -12.5, SNP_ReadPosRankSum_Min: -8.0,
-			INDEL_QD_Min: 2.0, INDEL_QUAL_Min: 30.0, INDEL_FS_Max: 200.0,
-			INDEL_ReadPosRankSum_Min: -20.0, INDEL_SOR_Max: 10.0,
-		}
-		opts.MinGQ = 20
 
 		// ---------------------------------- Check dependencies ---------------------------------- //
-		deps, err := createSuperVcfDeps(opts.Caller, opts.Merger)
-		if err != nil {
-			return err
-		}
-		if depErr := utils.CheckDeps(deps); depErr != nil {
+		if depErr := utils.CheckDeps(rc.deps); depErr != nil {
 			return fmt.Errorf("dependency check failed: %w", depErr)
 		}
 
-		// Validate annotation inputs up front so a bad --database, --prg or
-		// --gene-description-tsv fails immediately rather than after variant calling.
-		if err := annotation.ValidateSuperVcfInputs(db, desc, prg); err != nil {
+		// Validate and preload annotation inputs up front so a missing/unbuilt
+		// --database or malformed --prg / --gene-description-tsv fails immediately
+		// rather than after variant calling, and does not get re-parsed later.
+		annInputs, err := annotation.PrepareSuperVcfInputs(rc.db, rc.desc, rc.prg)
+		if err != nil {
 			return fmt.Errorf("annotation preflight failed: %w", err)
 		}
 
 		// -------------------------------- Variant calling -------------------------------------- //
-		finalVCF, err := variants.RunPipeline(opts)
+		finalVCF, err := variants.RunPipeline(rc.opts)
 		if err != nil {
 			return err
 		}
@@ -125,7 +80,7 @@ VariantCalling followed by VariantAnnotation if you need to tune them.`,
 		// ----------------------------------- Annotation ---------------------------------------- //
 		color.Cyan("\n=============================== ANNOTATION ===============================\n\n")
 
-		aErr, superVcfs := annotation.CreateSuperVcf([]string{finalVCF}, db, bsaseq, desc, prg)
+		superVcfs, aErr := annotation.CreateSuperVcfWithInputs([]string{finalVCF}, rc.bsaseq, annInputs)
 		if aErr != nil {
 			return fmt.Errorf("annotating %s: %w", finalVCF, aErr)
 		}
@@ -135,17 +90,105 @@ VariantCalling followed by VariantAnnotation if you need to tune them.`,
 	},
 }
 
+func parseCreateSuperVcfFlags(cmd *cobra.Command) (superVcfRunConfig, error) {
+	opts, err := variantOptions(cmd)
+	if err != nil {
+		return superVcfRunConfig{}, err
+	}
+	if opts.NoMerging {
+		return superVcfRunConfig{}, fmt.Errorf("--no-merging cannot be used with CreateSuperVcf: annotation requires a merged VCF (use CreateGvcfs instead)")
+	}
+
+	flags := cmd.Flags()
+	db, err := flags.GetString("database")
+	if err != nil {
+		return superVcfRunConfig{}, err
+	}
+	db = strings.TrimSpace(db)
+	if db == "" {
+		return superVcfRunConfig{}, fmt.Errorf("a snpEff database is required: pass --database")
+	}
+
+	bsaseq, err := flags.GetBool("bsaseq")
+	if err != nil {
+		return superVcfRunConfig{}, err
+	}
+	desc, err := flags.GetString("gene-description-tsv")
+	if err != nil {
+		return superVcfRunConfig{}, err
+	}
+	prg, err := flags.GetString("prg")
+	if err != nil {
+		return superVcfRunConfig{}, err
+	}
+
+	bqsr, err := flags.GetBool("bqsr")
+	if err != nil {
+		return superVcfRunConfig{}, err
+	}
+	opts.NoBqsr = !bqsr
+
+	lightFilter, err := flags.GetBool("light-filtering")
+	if err != nil {
+		return superVcfRunConfig{}, err
+	}
+	minGQ, err := flags.GetInt("min-gq")
+	if err != nil {
+		return superVcfRunConfig{}, err
+	}
+	if flags.Changed("min-gq") && minGQ <= 0 {
+		return superVcfRunConfig{}, fmt.Errorf("--min-gq must be greater than 0, got %d", minGQ)
+	}
+
+	hf := variants.DefaultHardFilterConfig()
+	hf.LightFilter = lightFilter
+	opts.HardFilter = hf
+	opts.MinGQ = minGQ
+	opts.StrictCompleteness = true
+
+	deps, err := createSuperVcfDepsFor(opts.Caller, opts.Merger, opts.SkipVerification)
+	if err != nil {
+		return superVcfRunConfig{}, err
+	}
+
+	return superVcfRunConfig{
+		opts:   opts,
+		db:     db,
+		bsaseq: bsaseq,
+		desc:   desc,
+		prg:    prg,
+		deps:   deps,
+	}, nil
+}
+
 // createSuperVcfDeps returns the external binaries CreateSuperVcf requires for
-// the given caller/merger combination. gatk is always required because the
-// annotation stage runs gatk VariantsToTable regardless of which caller ran.
+// the given caller/merger combination with input verification enabled.
 func createSuperVcfDeps(caller, merger string) ([]string, error) {
+	return createSuperVcfDepsFor(caller, merger, false)
+}
+
+// createSuperVcfDepsFor returns the external binaries CreateSuperVcf requires
+// for the given caller/merger combination. gatk is always required because the
+// annotation stage runs gatk VariantsToTable regardless of which caller ran;
+// samtools is required whenever BAM/CRAM verification is active.
+func createSuperVcfDepsFor(caller, merger string, skipVerification bool) ([]string, error) {
+	caller = strings.ToLower(strings.TrimSpace(caller))
+	merger = strings.ToLower(strings.TrimSpace(merger))
+
 	deps := []string{"bcftools", "tabix", "snpEff", "java", "gatk"}
+	if !skipVerification {
+		deps = append(deps, "samtools")
+	}
+
 	switch caller {
 	case "gatk":
+		if merger != "gatk" && merger != "glnexus" {
+			return nil, fmt.Errorf("merger must be gatk or glnexus, got %q", merger)
+		}
 	case "deepvariant":
 		deps = append(deps, "docker")
 		if merger != "glnexus" {
-			return nil, fmt.Errorf("use glnexus as the merger when the caller is deepvariant")
+			return nil, fmt.Errorf("use glnexus as the merger when the caller is deepvariant, got %q", merger)
 		}
 	default:
 		return nil, fmt.Errorf("caller must be gatk or deepvariant, got %q", caller)
@@ -159,4 +202,7 @@ func createSuperVcfDeps(caller, merger string) ([]string, error) {
 func init() {
 	rootCmd.AddCommand(CreateSuperVcfCmd)
 	CreateSuperVcfCmd.Flags().SortFlags = false
+	CreateSuperVcfCmd.Flags().Bool("bqsr", true, "Run base quality score recalibration")
+	CreateSuperVcfCmd.Flags().Bool("light-filtering", false, "Apply the relaxed (light) filter thresholds")
+	CreateSuperVcfCmd.Flags().Int("min-gq", 20, "DeepVariant: minimum genotype quality in at least one sample")
 }

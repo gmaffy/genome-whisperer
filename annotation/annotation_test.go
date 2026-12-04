@@ -213,3 +213,89 @@ func TestAnnotateSuperVcfFileHandlesLineOver10MB(t *testing.T) {
 		t.Errorf("trailing row missing or corrupt: %q", lines[2])
 	}
 }
+
+func TestPrepareSuperVcfInputsSymlinkAndBuiltDBCheck(t *testing.T) {
+	tmp := t.TempDir()
+
+	// Emulate a Bioconda/Homebrew layout where <tmp>/bin/snpEff is a symlink to
+	// <tmp>/share/snpeff/snpEff and snpEff.config sits beside the target.
+	binDir := filepath.Join(tmp, "bin")
+	shareDir := filepath.Join(tmp, "share", "snpeff")
+	if err := os.MkdirAll(binDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(shareDir, "data", "squash_v1.1"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Fake launcher: supports `-c <cfg> databases` for built-in DB fallback, and
+	// records invocations so we can verify locally built custom DBs need 0 JVM runs.
+	markerLog := filepath.Join(tmp, "snpeff_invocations.log")
+	launcher := filepath.Join(shareDir, "snpEff")
+	script := "#!/usr/bin/env bash\necho \"$*\" >> " + markerLog + "\n" +
+		"if [[ \"$*\" == *\"databases\"* ]]; then\n  printf \"athaliana\\tArabidopsis_thaliana\\n\"\n  exit 0\nfi\nexit 1\n"
+	if err := os.WriteFile(launcher, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(launcher, filepath.Join(binDir, "snpEff")); err != nil {
+		t.Fatal(err)
+	}
+
+	cfgPath := filepath.Join(shareDir, "snpEff.config")
+	if err := os.WriteFile(cfgPath, []byte("data.dir = ./data\nsquash_v1.1.genome : squash\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	// 1. Declared in snpEff.config, but snpEffectPredictor.bin is missing (failed build).
+	if err := ValidateSuperVcfInputs("squash_v1.1", "", ""); err == nil {
+		t.Fatal("expected preflight failure when snpEffectPredictor.bin is missing")
+	} else if !strings.Contains(err.Error(), "not built") {
+		t.Errorf("expected 'not built' error, got: %v", err)
+	}
+
+	// 2. Write snpEffectPredictor.bin + sidecars -> succeeds without invoking snpEff JVM.
+	predictor := filepath.Join(shareDir, "data", "squash_v1.1", "snpEffectPredictor.bin")
+	if err := os.WriteFile(predictor, []byte("bin"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	descPath := filepath.Join(tmp, "desc.tsv")
+	if err := os.WriteFile(descPath, []byte("G1\tResistance protein\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	prgPath := filepath.Join(tmp, "prg.tsv")
+	prgContent := "QseqID\tQlen\tPercIdent\tLength\tEval\nG1\t500\t91.2\t480\t1e-80\n"
+	if err := os.WriteFile(prgPath, []byte(prgContent), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	inputs, err := PrepareSuperVcfInputs("squash_v1.1", descPath, prgPath)
+	if err != nil {
+		t.Fatalf("PrepareSuperVcfInputs failed: %v", err)
+	}
+	if inputs.ConfigPath != cfgPath || inputs.SnpEffDir != shareDir {
+		t.Errorf("unexpected snpEff paths: dir=%q cfg=%q", inputs.SnpEffDir, inputs.ConfigPath)
+	}
+	if inputs.GeneDesc["G1"] != "Resistance protein" {
+		t.Errorf("unexpected preloaded GeneDesc: %+v", inputs.GeneDesc)
+	}
+	if inputs.PrgMap["G1"].eval != "1e-80" {
+		t.Errorf("unexpected preloaded PrgMap: %+v", inputs.PrgMap)
+	}
+	if _, statErr := os.Stat(markerLog); statErr == nil {
+		t.Errorf("expected zero snpEff CLI invocations for locally built custom DB, but log exists")
+	}
+
+	// 3. Built-in DB not declared in plain snpEff.config falls back to `snpEff -c <cfg> databases`.
+	builtinPred := filepath.Join(shareDir, "data", "athaliana", "snpEffectPredictor.bin")
+	if err := os.MkdirAll(filepath.Dir(builtinPred), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(builtinPred, []byte("bin"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PrepareSuperVcfInputs("athaliana", "", ""); err != nil {
+		t.Fatalf("expected built-in DB with predictor + databases match to pass, got: %v", err)
+	}
+}

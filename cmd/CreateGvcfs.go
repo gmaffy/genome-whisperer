@@ -6,6 +6,7 @@ package cmd
 import (
 	"fmt"
 	"log"
+	"strings"
 
 	"github.com/gmaffy/genome-whisperer/utils"
 	"github.com/gmaffy/genome-whisperer/variants"
@@ -97,6 +98,38 @@ func variantOptions(cmd *cobra.Command) (variants.Options, error) {
 	if err != nil {
 		return variants.Options{}, err
 	}
+	configFile, err := get.GetString("config")
+	if err != nil {
+		return variants.Options{}, err
+	}
+
+	// Load --config before resolving --genomes-dir so Species/Version/Reference
+	// from the config file participate in reference auto-resolution, while flags
+	// explicitly set on the command line still take precedence.
+	if configFile != "" {
+		cfg, cErr := utils.ReadConfig(configFile)
+		if cErr != nil {
+			return variants.Options{}, fmt.Errorf("reading config %s: %w", configFile, cErr)
+		}
+		if refFasta == "" {
+			refFasta = cfg.Reference
+		}
+		if outDir == "" {
+			outDir = cfg.OutputDir
+		}
+		if species == "" {
+			species = cfg.Species
+		}
+		if refVer == "" {
+			refVer = cfg.Version
+		}
+		if len(bams) == 0 {
+			bams = cfg.Bams
+		}
+	}
+
+	caller = strings.ToLower(strings.TrimSpace(caller))
+	merger = strings.ToLower(strings.TrimSpace(merger))
 
 	// --model-type only has a meaning for DeepVariant. Leaving it empty lets
 	// CreateGvcfs fall back to the data directory's long-read naming convention,
@@ -106,8 +139,7 @@ func variantOptions(cmd *cobra.Command) (variants.Options, error) {
 	}
 
 	// Resolve the reference from --genomes-dir when one is given. Otherwise leave
-	// it as passed: it may still be empty here and be filled in from a config
-	// file by the caller, and the stages validate it before use.
+	// it as passed so the stages validate it before use.
 	resolvedFasta := refFasta
 	if genomesDir != "" {
 		resolved, rErr := utils.ResolveRefFasta(refFasta, genomesDir, species, refVer)

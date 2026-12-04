@@ -55,7 +55,13 @@ type bgzfWriter struct {
 }
 
 func newBGZFWriter(w io.Writer, level int) *bgzfWriter {
-	workers := runtime.GOMAXPROCS(0)
+	return newBGZFWriterPool(w, level, runtime.GOMAXPROCS(0))
+}
+
+func newBGZFWriterPool(w io.Writer, level, workers int) *bgzfWriter {
+	if workers < 1 {
+		workers = 1
+	}
 	bw := &bgzfWriter{
 		w:       w,
 		level:   level,
