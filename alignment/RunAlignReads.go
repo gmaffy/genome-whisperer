@@ -63,6 +63,17 @@ func RunAlignReads(referencePath string, forwardPath string, reversePath string,
 
 	// ========================== CREATING RGMD (depending on aligner ) STARTS ====================================== //
 
+	// GPU (see SetGPU): fq2bam does BWA_MEM and MARK_DUPLICATES in one step and
+	// marks both completed, so the CPU blocks below skip themselves. Without a
+	// GPU, or if it fails under --gpu auto, nothing changes.
+	if aligner == "bwa-mem2" || aligner == "bwa-mem" {
+		var gpuErr error
+		if logged, gpuErr = fq2bamStage(referencePath, forwardPath, reversePath, sampleName, libName, rgmdBam, logged, jlog, verbose); gpuErr != nil {
+			jlog.Error("ALIGNMENT", "PROGRAM", "FQ2BAM", "SAMPLE", sampleName, "CHROMOSOME", "ALL", "STATUS", fmt.Sprintf("FAILED - %s", gpuErr))
+			return "", gpuErr
+		}
+	}
+
 	if aligner == "bwa-mem2" {
 		fmt.Printf("\n\n ----------------------------------------- Running aligner: bwa mem -------------------------------------------------------- \n\n")
 

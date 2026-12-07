@@ -108,6 +108,13 @@ func init() {
 	pf.String("model-type", "WGS", "DeepVariant model: WGS, WES, PACBIO, ONT_R104 or HYBRID_PACBIO_ILLUMINA")
 	pf.Bool("no-merging", false, "Do not merge gVCFs")
 
+	// ------------------------------------ GPU (Parabricks) ------------------------------------ //
+	pf.String("gpu", "off", "Use NVIDIA Parabricks (AlignReads, BQSR, gVCF calling): off, auto (when the machine qualifies) or on (required)")
+	pf.String("parabricks-version", "4.8.0-1", "Parabricks container tag")
+	pf.Int("num-gpus", 1, "GPUs per Parabricks job; jobs run in parallel across the remaining GPUs")
+	pf.Bool("gpu-direct-cram", false, "AlignReads --data-dir: have fq2bam write the RGMD cram directly, skipping the BAM-to-CRAM step (CRAM version is Parabricks' choice)")
+	pf.Bool("gpu-low-memory", false, "Force Parabricks low-memory modes (switched on automatically for GPUs under 18 GB)")
+
 	// ---------------------------------------- Annotation -------------------------------------- //
 	pf.String("gff", "", "Path to the GFF3 annotation")
 	pf.String("database", "", "snpEff database name")

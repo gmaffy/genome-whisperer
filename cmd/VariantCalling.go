@@ -207,6 +207,10 @@ STAGES
 			return fmt.Errorf("caller must be gatk or deepvariant, got %q", opts.Caller)
 		}
 
+		if opts.GPU, err = resolveGPU(cmd); err != nil {
+			return err
+		}
+
 		// ------------------------------------- Run pipeline ------------------------------------- //
 		finalVCF, err := variants.RunPipeline(opts)
 		if err != nil {

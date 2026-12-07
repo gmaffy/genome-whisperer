@@ -8,6 +8,7 @@ import (
 	"log"
 	"strings"
 
+	"github.com/fatih/color"
 	"github.com/gmaffy/genome-whisperer/utils"
 	"github.com/gmaffy/genome-whisperer/variants"
 	"github.com/spf13/cobra"
@@ -171,6 +172,51 @@ func variantOptions(cmd *cobra.Command) (variants.Options, error) {
 	}, nil
 }
 
+// resolveGPU reads the --gpu flags and decides whether the GPU steps run on
+// Parabricks. It is separate from variantOptions so that commands that never
+// call variants (MergeGvcfs) do not probe the GPU or start a container.
+func resolveGPU(cmd *cobra.Command) (*utils.Parabricks, error) {
+	get := cmd.Flags()
+	modeStr, err := get.GetString("gpu")
+	if err != nil {
+		return nil, err
+	}
+	mode, err := utils.ParseGPUMode(modeStr)
+	if err != nil {
+		return nil, err
+	}
+	version, err := get.GetString("parabricks-version")
+	if err != nil {
+		return nil, err
+	}
+	perJob, err := get.GetInt("num-gpus")
+	if err != nil {
+		return nil, err
+	}
+	lowMem, err := get.GetBool("gpu-low-memory")
+	if err != nil {
+		return nil, err
+	}
+	pb, err := utils.ResolveParabricks(utils.ParabricksConfig{
+		Mode:       mode,
+		Version:    version,
+		GPUsPerJob: perJob,
+		LowMemory:  lowMem,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if pb.Active() {
+		if pb.DirectCram, err = get.GetBool("gpu-direct-cram"); err != nil {
+			return nil, err
+		}
+	}
+	if mode != utils.GPUOff && !pb.Active() {
+		color.Yellow("%s. Running on the CPU.\n", pb.Summary())
+	}
+	return pb, nil
+}
+
 // CreateGvcfsCmd represents the CreateGvcfs command
 var CreateGvcfsCmd = &cobra.Command{
 	Use:   "CreateGvcfs",
@@ -211,6 +257,10 @@ var CreateGvcfsCmd = &cobra.Command{
 			}
 		default:
 			return fmt.Errorf("caller must be gatk or deepvariant, got %q", opts.Caller)
+		}
+
+		if opts.GPU, err = resolveGPU(cmd); err != nil {
+			return err
 		}
 
 		gvcfs, _, err := variants.CreateGvcfs(opts)

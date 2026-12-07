@@ -116,6 +116,10 @@ if you need to tune individual SNP/INDEL annotation cutoffs.`,
 			return fmt.Errorf("annotation preflight failed: %w", err)
 		}
 
+		if rc.opts.GPU, err = resolveGPU(cmd); err != nil {
+			return err
+		}
+
 		// -------------------------------- Variant calling -------------------------------------- //
 		finalVCF, err := variants.RunPipeline(rc.opts)
 		if err != nil {

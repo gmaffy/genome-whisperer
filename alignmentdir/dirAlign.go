@@ -256,7 +256,7 @@ type sampleResult struct {
 	err     error
 }
 
-func RunAlignReadsDir(dataDir string, species string, refVer string, refFasta string, genomesDir string, verbose bool, gatkLogLevel string, aligner string, preset string, quick bool, skipVer bool, bqsr bool, bootstrap bool, knownSites []string, threads int) {
+func RunAlignReadsDir(dataDir string, species string, refVer string, refFasta string, genomesDir string, verbose bool, gatkLogLevel string, aligner string, preset string, quick bool, skipVer bool, bqsr bool, bootstrap bool, knownSites []string, threads int, gpu *utils.Parabricks) {
 	dInfo, err := os.Stat(dataDir)
 	if err != nil {
 		fmt.Printf("Error accessing data directory: %s\n", dataDir)
@@ -492,6 +492,24 @@ func RunAlignReadsDir(dataDir string, species string, refVer string, refFasta st
 		threads = totalCores
 	}
 
+	opts := newRuntimeOpts(threads, maxParallelJobs)
+
+	// Parabricks: decided once, here, before any sample starts, and before the
+	// pbmm2 checks below, which depend on whether long reads go to the GPU. fq2bam needs a
+	// classic BWA index, built now if any queued sample aligns from reads.
+	opts.gpu = gpu
+	alignsOnGPU := false
+	for _, task := range tasks {
+		if containsReason(task.plan, ReasonAlignFromReads) && gpuAligner(task.aligner) {
+			alignsOnGPU = true
+			break
+		}
+	}
+	if gpuErr := prepareGPU(&opts, resolvedFasta, alignsOnGPU, verbose); gpuErr != nil {
+		color.Red("%v\n", gpuErr)
+		return
+	}
+
 	// pbmm2's tools are only required once the scan says the tree actually
 	// holds long reads, which is why this is checked here rather than from the
 	// --aligner flag: a mixed run asks for bwa-mem2 and still needs them.
@@ -506,27 +524,34 @@ func RunAlignReadsDir(dataDir string, species string, refVer string, refFasta st
 		// pbmm2 only: duplicate marking here is GATK's, including for long-read
 		// samples. pbmarkdup cannot write a BAM aligned from a FASTQ — it needs
 		// the native PacBio per-read tags a FASTQ cannot carry.
+		// With a GPU and a preset Parabricks minimap2 covers, pbmm2 is only the
+		// fall back, so a machine without it can still align long reads.
+		_, mm2OK := alignment.Minimap2Preset(preset)
+		gpuLongReads := opts.gpu.Active() && mm2OK
 		if depErr := utils.CheckDeps([]string{"pbmm2"}); depErr != nil {
-			color.Red("Long-read samples are queued but their tools are missing: %v\n", depErr)
-			return
-		}
-		// Built once, here, while the run is still single-threaded. Building it
-		// lazily inside the aligner meant every concurrent long-read sample
-		// racing to write the same file.
-		refIndex, idxErr := alignment.EnsurePbmm2Index(resolvedFasta, preset, verbose)
-		if idxErr != nil {
-			color.Red("Could not prepare the pbmm2 reference index: %v\n", idxErr)
-			return
-		}
-		for i := range tasks {
-			if tasks[i].longRead {
-				tasks[i].refIndex = refIndex
+			if !gpuLongReads {
+				color.Red("Long-read samples are queued but their tools are missing: %v\n", depErr)
+				return
+			}
+			color.Yellow("pbmm2 is not installed: long-read samples align on the GPU only, with no CPU fall back.\n")
+		} else {
+			// Built once, here, while the run is still single-threaded. Building it
+			// lazily inside the aligner meant every concurrent long-read sample
+			// racing to write the same file.
+			refIndex, idxErr := alignment.EnsurePbmm2Index(resolvedFasta, preset, verbose)
+			if idxErr != nil {
+				color.Red("Could not prepare the pbmm2 reference index: %v\n", idxErr)
+				return
+			}
+			for i := range tasks {
+				if tasks[i].longRead {
+					tasks[i].refIndex = refIndex
+				}
 			}
 		}
 	}
 
 	results := make([]sampleResult, len(tasks))
-	opts := newRuntimeOpts(threads, maxParallelJobs)
 
 	color.Cyan("Processing %d samples using %d threads each (Max parallel jobs: %d)\n", len(tasks), threads, maxParallelJobs)
 	color.Cyan("GATK: %d JVM slots, %s per sample step, %s per shard, %d interval shards, %d pair-HMM threads\n\n",
@@ -778,6 +803,10 @@ func processSample(task sampleTask, refFasta, gatkLogLevel string, verbose, quic
 		produced = append(produced, paths...)
 	}
 
+	// Set when fq2bam wrote the rgmd.cram itself (--gpu-direct-cram), so the
+	// BAM → CRAM step that follows has nothing to convert.
+	cramWrittenDirectly := false
+
 	color.Cyan("[%s] Plan (%d steps): %v\n", sn, len(task.plan), task.plan)
 
 	for i, step := range task.plan {
@@ -809,19 +838,50 @@ func processSample(task sampleTask, refFasta, gatkLogLevel string, verbose, quic
 			}
 
 			sortedBamPath = filepath.Join(task.bamDir, sn+".sorted.bam")
-			color.Cyan("[%s] Aligning PE reads → %s using %s ...\n", sn, sortedBamPath, task.aligner)
-			if err := alignPairedReads(task.fwd, task.rev, refFasta, sortedBamPath, sn, task.aligner, opts.threads, verbose); err != nil {
-				color.Red("[%s] Alignment failed: %v\n", sn, err)
+			rgmdBamPath = alignment.RgmdBamPath(sortedBamPath)
+
+			// CPU: align to sorted.bam, then MarkDuplicates to rgmd.bam.
+			alignOnCPU := func() error {
+				color.Cyan("[%s] Aligning PE reads → %s using %s ...\n", sn, sortedBamPath, task.aligner)
+				if err := alignPairedReads(task.fwd, task.rev, refFasta, sortedBamPath, sn, task.aligner, opts.threads, verbose); err != nil {
+					color.Red("[%s] Alignment failed: %v\n", sn, err)
+					return err
+				}
+				wrote(sortedBamPath)
+				color.Green("[%s] Alignment done: %s\n", sn, sortedBamPath)
+
+				color.Cyan("[%s] MarkDuplicates: sorted.bam → rgmd.bam ...\n", sn)
+				if err := alignment.MarkDuplicates(refFasta, sortedBamPath, verbose, task.dupMarker, gatkLogLevel, opts.javaOpts, opts.threads); err != nil {
+					color.Red("[%s] MarkDuplicates failed: %v\n", sn, err)
+					return err
+				}
+				return nil
+			}
+			// GPU: fq2bam does all three and writes rgmd.bam directly.
+			var alignOnGPU func() error
+			if opts.gpuAlign && gpuAligner(task.aligner) {
+				alignOnGPU = func() error {
+					if !opts.gpu.DirectCram {
+						return alignment.Fq2Bam(opts.gpu, task.fwd, task.rev, refFasta, sn, pairedLibName(sn), rgmdBamPath, verbose)
+					}
+					cram := strings.TrimSuffix(rgmdBamPath, filepath.Ext(rgmdBamPath)) + ".cram"
+					if err := alignment.Fq2Bam(opts.gpu, task.fwd, task.rev, refFasta, sn, pairedLibName(sn), cram, verbose); err != nil {
+						return err
+					}
+					cramWrittenDirectly = true
+					return nil
+				}
+			}
+			if err := onGPU(opts, sn, "fq2bam (align + sort + MarkDuplicates)", alignOnGPU, alignOnCPU); err != nil {
 				return sampleResult{sample: sn, err: err}
 			}
-			wrote(sortedBamPath)
-			color.Green("[%s] Alignment done: %s\n", sn, sortedBamPath)
-
-			rgmdBamPath = alignment.RgmdBamPath(sortedBamPath)
-			color.Cyan("[%s] MarkDuplicates: sorted.bam → rgmd.bam ...\n", sn)
-			if err := alignment.MarkDuplicates(refFasta, sortedBamPath, verbose, task.dupMarker, gatkLogLevel, opts.javaOpts, opts.threads); err != nil {
-				color.Red("[%s] MarkDuplicates failed: %v\n", sn, err)
-				return sampleResult{sample: sn, err: err}
+			if cramWrittenDirectly {
+				rgmdCramPath = strings.TrimSuffix(rgmdBamPath, filepath.Ext(rgmdBamPath)) + ".cram"
+				wrote(rgmdCramPath)
+				// No rgmd.bam on this route; BQSR reads the cram.
+				rgmdBamPath = ""
+				color.Green("[%s] fq2bam wrote %s directly\n", sn, rgmdCramPath)
+				break
 			}
 			wrote(rgmdBamPath)
 			color.Green("[%s] MarkDuplicates done: %s\n", sn, rgmdBamPath)
@@ -855,8 +915,19 @@ func processSample(task sampleTask, refFasta, gatkLogLevel string, verbose, quic
 			}
 
 			sortedBamPath = filepath.Join(task.bamDir, sn+".sorted.bam")
-			color.Cyan("[%s] Aligning long reads → %s using pbmm2 (preset %s) ...\n", sn, sortedBamPath, task.preset)
-			if err := alignLongReads(task.se, task.refIndex, sortedBamPath, sn, task.preset, opts.threads, verbose); err != nil {
+			alignLongOnCPU := func() error {
+				color.Cyan("[%s] Aligning long reads → %s using pbmm2 (preset %s) ...\n", sn, sortedBamPath, task.preset)
+				return alignLongReads(task.se, task.refIndex, sortedBamPath, sn, task.preset, opts.threads, verbose)
+			}
+			// GPU: Parabricks minimap2 writes the same sorted.bam; duplicate
+			// marking below is GATK's either way.
+			var alignLongOnGPU func() error
+			if mm2Preset, ok := alignment.Minimap2Preset(task.preset); ok {
+				alignLongOnGPU = func() error {
+					return alignLongReadsGPU(opts.gpu, task.se, refFasta, sortedBamPath, sn, mm2Preset, verbose)
+				}
+			}
+			if err := onGPU(opts, sn, "minimap2 (long reads)", alignLongOnGPU, alignLongOnCPU); err != nil {
 				color.Red("[%s] Alignment failed: %v\n", sn, err)
 				return sampleResult{sample: sn, err: err}
 			}
@@ -950,6 +1021,10 @@ func processSample(task sampleTask, refFasta, gatkLogLevel string, verbose, quic
 		// rgmd.bam → rgmd.cram                                                //
 		// ------------------------------------------------------------------ //
 		case ReasonConvertRgmdBam:
+			if cramWrittenDirectly {
+				color.Green("[%s] rgmd.cram already written by fq2bam; nothing to convert\n", sn)
+				continue
+			}
 			color.Cyan("[%s] Converting rgmd.bam → rgmd.cram ...\n", sn)
 			if err := alignment.BamToCram(rgmdBamPath, refFasta, opts.threads, verbose); err != nil {
 				color.Red("[%s] BamToCram (rgmd) failed: %v\n", sn, err)
@@ -1005,6 +1080,14 @@ func processSample(task sampleTask, refFasta, gatkLogLevel string, verbose, quic
 				}
 				bqsrInput = rgmdBamPath
 				color.Cyan("[%s] Reading %s — a .crai cannot be read as a BAI on this reference\n", sn, filepath.Base(bqsrInput))
+			}
+			// Parabricks documents bqsr's input as a BAM, so give it the
+			// rgmd.bam wherever an indexed one is still on disk. The outputs
+			// are named from the shared stem, so they do not change.
+			if opts.gpu.Active() {
+				if bam := gpuReadableBam(rgmdBamPath); bam != "" {
+					bqsrInput = bam
+				}
 			}
 
 			sampleKnownSites := append([]string(nil), knownSites...)
@@ -1174,6 +1257,10 @@ func getAlignmentFileInfo(path, refFasta string, verbose, quick bool) FileInfo {
 	return info
 }
 
+// pairedLibName is the LB a directory-mode paired sample's read group carries,
+// on the CPU and GPU routes alike.
+func pairedLibName(sample string) string { return sample + "_1" }
+
 func alignPairedReads(fwd, rev, refFasta, sortedBam, sample, aligner string, threads int, verbose bool) error {
 	// Clear the target and every index spelling beside it. This used to remove
 	// only a .bai for a BAM, which BamIndex has not written since it moved to
@@ -1184,7 +1271,7 @@ func alignPairedReads(fwd, rev, refFasta, sortedBam, sample, aligner string, thr
 		return err
 	}
 
-	lib := fmt.Sprintf("%s_1", sample)
+	lib := pairedLibName(sample)
 	var err error
 	switch aligner {
 	case "bwa-mem2":
@@ -1221,6 +1308,25 @@ func runBQSR(refFasta, input, bamDir string, knownSites []string, opts runtimeOp
 	}
 	if err := removeIfExists(indexCandidates(output)...); err != nil {
 		return "", err
+	}
+
+	if opts.gpu.Active() {
+		color.Cyan("[%s] BQSR on the GPU (Parabricks) ...\n", sn)
+		gErr := runBQSRGPU(refFasta, input, output, recalTable, knownSites, opts, verbose)
+		if gErr == nil {
+			color.Green("[%s] BQSR completed on the GPU (no second pass or QC plot on this route)\n", sn)
+			return output, nil
+		}
+		if opts.gpu.MustUseGPU() {
+			return "", fmt.Errorf("BQSR on the GPU: %w", gErr)
+		}
+		color.Yellow("[%s] BQSR failed on the GPU (%v); retrying on the CPU\n", sn, gErr)
+		if err := removeIfExists(output, recalTable); err != nil {
+			return "", err
+		}
+		if err := removeIfExists(indexCandidates(output)...); err != nil {
+			return "", err
+		}
 	}
 
 	var args []string
@@ -1326,10 +1432,28 @@ func createBootstrapKnownSites(refFasta, input, bamDir, gatkLogLevel string, opt
 			name:   "HaplotypeCaller",
 			output: rawVCF,
 			run: func() error {
-				if useScatter(refFasta) {
-					return scatterHaplotypeCaller(refFasta, input, rawVCF, shardDir, opts, verbose)
+				onCPU := func() error {
+					if useScatter(refFasta) {
+						return scatterHaplotypeCaller(refFasta, input, rawVCF, shardDir, opts, verbose)
+					}
+					return runGatk(wholeGenomeCall, verbose)
 				}
-				return runGatk(wholeGenomeCall, verbose)
+				// One GPU process over the whole genome: no interval scatter.
+				var onGPUFn func() error
+				if opts.gpu.Active() {
+					onGPUFn = func() error {
+						if err := alignment.PBHaplotypeCaller(opts.gpu, refFasta, input, rawVCF, verbose); err != nil {
+							_ = removeIfExists(rawVCF, rawVCF+idxExt)
+							return err
+						}
+						// The next step's resume check wants an index beside it.
+						if _, err := os.Stat(rawVCF + idxExt); err == nil {
+							return nil
+						}
+						return runGatk(fmt.Sprintf(`gatk --java-options "%s" IndexFeatureFile -I %s`, opts.javaOpts, shQuote(rawVCF)), verbose)
+					}
+				}
+				return onGPU(opts, filepath.Base(base), "HaplotypeCaller (bootstrap)", onGPUFn, onCPU)
 			},
 		},
 		{

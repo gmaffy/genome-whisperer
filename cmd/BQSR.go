@@ -69,6 +69,13 @@ If no known-sites file is provided, a bootstrap method of generating one is run`
 			log.Fatalf("Error getting gatk log level flag: %v", gtErr)
 		}
 
+		// Parabricks for bqsr/applybqsr and the bootstrap HaplotypeCaller.
+		gpu, gpuErr := resolveGPU(cmd)
+		if gpuErr != nil {
+			log.Fatalf("%v", gpuErr)
+		}
+		alignment.SetGPU(gpu)
+
 		_, lErr := os.Stat(logFile)
 		if lErr != nil {
 			fmt.Printf("Log file: %s does not exist", logFile)

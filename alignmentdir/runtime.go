@@ -23,6 +23,12 @@ type runtimeOpts struct {
 	shardJava  string // --java-options for the scattered GATK steps
 	shardCount int    // interval shards a whole-genome GATK step is split into
 	pairHmm    int    // --native-pair-hmm-threads per HaplotypeCaller shard
+
+	// gpu is the Parabricks backend; nil or disabled means CPU everywhere.
+	// gpuAlign is narrower: fq2bam also needs a classic BWA index, so the run
+	// can use the GPU for BQSR while aligning on the CPU. See prepareGPU.
+	gpu      *utils.Parabricks
+	gpuAlign bool
 }
 
 // gatkSlots bounds how many GATK JVMs run at once across the whole process.

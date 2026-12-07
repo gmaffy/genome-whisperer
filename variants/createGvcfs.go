@@ -34,6 +34,10 @@ type Options struct {
 	ModelType    string // DeepVariant model; empty means infer from the sample name
 	GatkLogLevel string
 
+	// GPU is the Parabricks backend for gVCF calling. Nil or disabled means
+	// the CPU tools; see utils.ResolveParabricks.
+	GPU *utils.Parabricks
+
 	// Filtering. HardFilter carries the GATK thresholds; MinGQ is the extra
 	// genotype-quality cutoff used by the DeepVariant profile, whose output has
 	// none of the GATK annotations.
@@ -575,6 +579,17 @@ func CreateGvcfs(opts Options) (map[string][]string, int, error) {
 		return nil, 0, fmt.Errorf("getting chromosomes and contigs: %w", err)
 	}
 
+	if opts.GPU.Active() {
+		if reason := gpuIneligibleReason(chroms, contigs); reason != "" {
+			if opts.GPU.MustUseGPU() {
+				return nil, 0, fmt.Errorf("--gpu on, but this reference cannot use Parabricks: %s", reason)
+			}
+			color.Yellow("Parabricks not used for this reference: %s. Calling on the CPU.\n", reason)
+			opts.GPU = nil
+		}
+	}
+	color.Cyan("%s\n\n", opts.GPU.Summary())
+
 	// =================================== Discover samples ===================================== //
 
 	color.Cyan("================================== Discovering samples =================================\n\n")
@@ -613,6 +628,11 @@ func CreateGvcfs(opts Options) (map[string][]string, int, error) {
 	if maxParallel < 1 {
 		maxParallel = 1
 	}
+	// GPU jobs queue for a free GPU inside opts.GPU.Run, so the pool only has to
+	// be at least as wide as the number of GPU groups to keep every GPU busy.
+	if n := opts.GPU.Concurrency(); n > maxParallel {
+		maxParallel = n
+	}
 	gatkHeapGB := gatkCallerHeapGB(availableMemGB(), maxParallel)
 	color.Cyan("Machine has %d cores. %d threads per job -> max %d parallel jobs\n\n",
 		totalCores, opts.Threads, maxParallel)
@@ -630,6 +650,19 @@ func CreateGvcfs(opts Options) (map[string][]string, int, error) {
 
 	// ======================================== Run jobs ======================================== //
 
+	// On the GPU, a sample's remaining chromosomes are called in one pbrun
+	// process and split back into the per-chromosome files, which saves the
+	// tool's start-up once per chromosome. Whatever that does not finish is
+	// left in remaining for the per-job loop below.
+	var gpuCreated int
+	if opts.GPU.Active() {
+		var gpuDone map[string][]string
+		gpuDone, gpuCreated, remaining = gpuWholeSampleCalls(opts, caller, remaining)
+		for chrom, paths := range gpuDone {
+			gvcfs[chrom] = append(gvcfs[chrom], paths...)
+		}
+	}
+
 	jobCh := make(chan gvcfJobResult, len(remaining))
 	for _, r := range remaining {
 		jobCh <- r
@@ -640,7 +673,7 @@ func CreateGvcfs(opts Options) (map[string][]string, int, error) {
 		mu          sync.Mutex
 		wg          sync.WaitGroup
 		failedTasks []FailedTask
-		created     int
+		created     = gpuCreated
 	)
 
 	// One tick per job regardless of outcome, so the bar always reaches 100%.
@@ -690,28 +723,20 @@ func CreateGvcfs(opts Options) (map[string][]string, int, error) {
 					verb = "re-creating corrupt"
 				}
 
-				// Honour --model-type when it is set. Only fall back to the data
-				// directory's "...lr" long-read naming convention when it is not,
-				// so the flag is never silently overridden.
-				modelType := opts.ModelType
-				if modelType == "" {
-					modelType = "WGS"
-					if strings.HasSuffix(strings.ToLower(j.sample.Sample), "lr") {
-						modelType = "PACBIO"
+				modelType := modelTypeFor(opts, j.sample)
+
+				// GPU first when Parabricks is on, then the CPU tool as the fall
+				// back; just the CPU tool otherwise. Both write the same file.
+				backends, cErr := gvcfBackends(opts, caller, j, theGVCF, modelType, gatkHeapGB)
+				for i, b := range backends {
+					if i > 0 {
+						color.Yellow("[Worker %d] [%s] %s failed for %s (%v); retrying with %s\n\n",
+							workerID, j.sample.label(), backends[i-1].label, j.chrom, cErr, b.label)
 					}
-				}
-
-				if caller == "gatk" {
-					utils.Printf("[Worker %d] %s %s %s gvcf with GATK\n", workerID, verb, j.sample.label(), j.chrom)
-				} else {
-					utils.Printf("[Worker %d] %s %s %s gvcf with DeepVariant (%s)\n", workerID, verb, j.sample.label(), j.chrom, modelType)
-				}
-
-				var cErr error
-				if caller == "gatk" {
-					_, cErr = createGvcfGATKWithResources(j.sample.Cram, opts.RefFasta, j.seqs, theGVCF, opts.GatkLogLevel, opts.Verbose, opts.Threads, gatkHeapGB)
-				} else {
-					_, cErr = CreateGvcfDV(j.sample.Cram, opts.RefFasta, j.seqs, theGVCF, opts.DVVer, modelType, opts.Verbose, opts.Threads)
+					utils.Printf("[Worker %d] %s %s %s gvcf with %s\n", workerID, verb, j.sample.label(), j.chrom, b.label)
+					if cErr = b.run(); cErr == nil {
+						break
+					}
 				}
 				_ = bar.Add(1)
 
@@ -784,6 +809,19 @@ func CreateGvcfs(opts Options) (map[string][]string, int, error) {
 		}
 	}
 	return gvcfs, len(samples), nil
+}
+
+// modelTypeFor is the DeepVariant model for a sample. --model-type wins when it
+// is set; only otherwise does the data directory's "...lr" long-read naming
+// convention pick PACBIO, so the flag is never silently overridden.
+func modelTypeFor(opts Options, s SampleWork) string {
+	if opts.ModelType != "" {
+		return opts.ModelType
+	}
+	if strings.HasSuffix(strings.ToLower(s.Sample), "lr") {
+		return "PACBIO"
+	}
+	return "WGS"
 }
 
 // checkGvcfCompleteness verifies that every expected chromosome group produced
@@ -1105,13 +1143,7 @@ func buildDeepVariantDockerArgs(bamDir, bamName, refDir, refName, gvcfDir, dvVer
 	return args
 }
 
-func currentDockerUserSpec() string {
-	uid, gid := os.Getuid(), os.Getgid()
-	if uid < 0 || gid < 0 {
-		return ""
-	}
-	return fmt.Sprintf("%d:%d", uid, gid)
-}
+func currentDockerUserSpec() string { return utils.CurrentDockerUserSpec() }
 
 func CreateGvcfDV(bam string, refFile string, chroms []SeqInfo, theGVCF string, dvVer string, modelType string, verbose bool, threadsPerJob int) (string, error) {
 	var regions string

@@ -48,10 +48,40 @@ Each command checks its dependencies before starting and reports anything missin
 |---|---|
 | Alignment | `samtools`, `gatk`, `java`, plus `bwa`, `bwa-mem2`, `bowtie2`, or `pbmm2` (+ `pbmarkdup`) |
 | Variant calling | `gatk`, `bcftools`, `tabix`; DeepVariant adds `docker`; GLnexus adds `glnexus_cli`, `bgzip` |
+| GPU variant calling (optional) | `docker`, `nvidia-smi`, NVIDIA Container Toolkit; a GPU with ≥16 GB and compute capability ≥7.5 |
 | Annotation | `snpEff`, `java` (plus `bcftools` for multi-contig parallel scatter-gather on indexed VCFs) |
 | PRG hits | `blastp` (BLAST+) and a PRGdb protein BLAST database |
 | Marker design | `bcftools` |
 | GoPan | `gffread`, `MAC2.0`, `megahit`, `masurca`, `seqtk`, `bedtools`, `bwa`, `bowtie2` |
+
+### GPU acceleration (NVIDIA Parabricks)
+
+Where the machine qualifies, these steps run on the GPU with
+[Parabricks](https://docs.nvidia.com/clara/parabricks/get-started). Outputs are the same
+files at the same paths as the CPU run, so resume, cleanup and merging work across both.
+
+| Command | CPU step | GPU step |
+|---|---|---|
+| `CreateGvcfs`, `VariantCalling`, `CreateSuperVcf` | HaplotypeCaller / DeepVariant gVCFs, one job per chromosome | one `pbrun haplotypecaller --gvcf` / `pbrun deepvariant --gvcf` per sample, split back into the same per-chromosome gVCFs |
+| `AlignReads` (short reads, `bwa-mem`/`bwa-mem2`; every route) | `bwa mem \| samtools sort` + `MarkDuplicates` | `pbrun fq2bam` → `<sample>.RGMD.bam`/`.cram` (no `sorted.bam`) |
+| `AlignReads --bqsr`, `BQSR` | `BaseRecalibrator` + `ApplyBQSR` (+ QC pass) | `pbrun bqsr` + `pbrun applybqsr` (no second pass or plot) |
+| `AlignReads --bqsr --bootstrap`, `BQSR --bootstrap` | HaplotypeCaller (scattered on large genomes) | one `pbrun haplotypecaller` over the genome |
+| `AlignReads --data-dir` (long reads, `--preset HIFI`/`CCS`/`ISOSEQ`) | `pbmm2 align` → `sorted.bam` | `pbrun minimap2 --preset map-pbmm2` / `splice:hq` → the same `sorted.bam`; GATK MarkDuplicates follows either way |
+
+`fq2bam` needs a classic BWA index (`ref.fa.bwt` etc.), which is built with `bwa index` when
+missing and `bwa` is installed. Otherwise alignment stays on the CPU and BQSR still uses the GPU.
+`GoBSAseq` and `GoPan` ignore `--gpu` for now and run on the CPU.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--gpu` | `off` | `auto`: use Parabricks when the machine qualifies, else CPU, and retry any failed GPU job on CPU. `on`: require it and never fall back |
+| `--parabricks-version` | `4.8.0-1` | Container tag (`nvcr.io/nvidia/clara/clara-parabricks`) |
+| `--num-gpus` | `1` | GPUs per job; jobs run in parallel across the GPUs |
+| `--gpu-low-memory` | off | Force low-memory modes (automatic below 18 GB) |
+| `--gpu-direct-cram` | off | `AlignReads --data-dir`: fq2bam writes `RGMD.cram` itself, skipping the BAM→CRAM step. Off by default because the CPU route writes CRAM 3.0 and Parabricks doesn't document its CRAM version |
+
+References with a contig longer than 512 Mb, and the `HYBRID_PACBIO_ILLUMINA` DeepVariant
+model, stay on the CPU. See `PARABRICKS_PLAN.md` for what is still to come.
 
 ---
 

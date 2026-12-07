@@ -187,6 +187,15 @@ var AlignReadsCmd = &cobra.Command{
 			log.Fatalf("Dependency check failed: %v", depErr)
 		}
 
+		// Parabricks: resolved once for every route. The data-directory route
+		// takes it as an argument; the config and inline routes (and anything
+		// else in the alignment package) pick it up from SetGPU.
+		gpu, gpuErr := resolveGPU(cmd)
+		if gpuErr != nil {
+			log.Fatalf("%v", gpuErr)
+		}
+		alignment.SetGPU(gpu)
+
 		if configFile != "" {
 			fmt.Println("Reading config file ...")
 			_, confErr := os.Stat(configFile)
@@ -208,7 +217,7 @@ var AlignReadsCmd = &cobra.Command{
 				fmt.Printf("Data directory %s does not exist", dataDir)
 				return
 			}
-			alignmentdir.RunAlignReadsDir(dataDir, speciesName, refVer, referencePath, genomesDir, verbose, gatkLogLevel, aligner, preset, quick, skipVerification, bqsr, bootstrap, knownSites, threads)
+			alignmentdir.RunAlignReadsDir(dataDir, speciesName, refVer, referencePath, genomesDir, verbose, gatkLogLevel, aligner, preset, quick, skipVerification, bqsr, bootstrap, knownSites, threads, gpu)
 		} else {
 			//fmt.Println("inline ...")
 			_, refErr := os.Stat(referencePath)

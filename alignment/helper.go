@@ -122,7 +122,7 @@ func CramToBam(cramPath, refFasta string, threads int, verbose bool) (string, er
 
 func BwaMem2Align(forwardPath string, reversePath string, referencePath string, sampleName string, libName string, threads int, sortedBam string, verbose bool) error {
 
-	readGroup := fmt.Sprintf("@RG\\tID:%s.1\\tSM:%s\\tLB:%s\\tPL:BGISEQ", sampleName, sampleName, libName)
+	readGroup := ReadGroup(sampleName, libName)
 	cmdStr := fmt.Sprintf(`bwa-mem2 mem -t %v -M -Y -R '%s' %s %s %s | %s`, threads, readGroup, referencePath, forwardPath, reversePath, sortCmd(sortedBam, threads))
 	fmt.Printf("\n-------------------------------------------------------------------\nRunning: %s ...\n------------------------------------------------------------------\n\n", cmdStr)
 
@@ -136,7 +136,7 @@ func BwaMem2Align(forwardPath string, reversePath string, referencePath string, 
 }
 
 func BwaMemAlign(forwardPath string, reversePath string, referencePath string, sampleName string, libName string, threads int, sortedBam string, verbose bool) error {
-	readGroup := fmt.Sprintf("@RG\\tID:%s.1\\tSM:%s\\tLB:%s\\tPL:BGISEQ", sampleName, sampleName, libName)
+	readGroup := ReadGroup(sampleName, libName)
 	cmdStr := fmt.Sprintf(`bwa mem -t %v -M -Y -R '%s' %s %s %s | %s`, threads, readGroup, referencePath, forwardPath, reversePath, sortCmd(sortedBam, threads))
 	fmt.Printf("\n-------------------------------------------------------------------\nRunning: %s ...\n------------------------------------------------------------------\n\n", cmdStr)
 
@@ -385,7 +385,7 @@ func markDupCmd(referencePath, sortedBam, dupMarker, gatkLogLevel, javaOpts stri
 		return fmt.Sprintf(`pbmarkdup -j %d %s %s`, samThreads(threads), sortedBam, rgmdBam), rgmdBam
 	}
 
-	rgmdMetrics := strings.TrimSuffix(rgmdBam, ".bam") + ".metrics.txt"
+	rgmdMetrics := RgmdMetricsPath(rgmdBam)
 
 	// --TMP_DIR matters as much as the heap: duplicate marking a
 	// whole-genome BAM spills a sorting collection roughly the size of the

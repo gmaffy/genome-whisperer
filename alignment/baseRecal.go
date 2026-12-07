@@ -5,6 +5,7 @@ import (
 	"log"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -46,6 +47,43 @@ func Recalibrate(ref string, bam string, knownSites []string, logFilePath string
 		plots = strings.TrimSuffix(bam, ".cram") + "recal_table_plots.pdf"
 		bqsrBam = strings.TrimSuffix(bam, ".cram") + "_bqsr.cram"
 
+	}
+
+	// ------------------------------------------- GPU (Parabricks) ------------------------------------------------- //
+	// One table, applied. The second BaseRecalibrator pass and AnalyzeCovariates
+	// only draw the before/after QC plot and are not run on this route, so it
+	// records PB_BQSR and a resumed run returns here instead of starting them.
+	if utils.StageHasCompleted(logged, "PB_BQSR", bam, "ALL") {
+		slog.Info(fmt.Sprintf("BQSR already completed on the GPU for bam file: %s. Skipping ....\n", bam))
+		return bqsrBam, nil
+	}
+	if !utils.StageHasCompleted(logged, "BaseRecalibrator", bam, "ALL") && !utils.StageHasCompleted(logged, "ApplyBQSR", bam, "ALL") {
+		pb, gErr := gpuForRef(ref)
+		if gErr != nil {
+			return "", gErr
+		}
+		if pb != nil {
+			ok, tErr := tryGPU(pb, filepath.Base(bam), "BQSR (bqsr + applybqsr)", func() error {
+				if err := PBBqsr(pb, ref, bam, knownSites, recalTable, verbose); err != nil {
+					return err
+				}
+				return PBApplyBqsr(pb, ref, bam, recalTable, bqsrBam, verbose)
+			})
+			if tErr != nil {
+				jlog.Error("BQSR", "PROGRAM", "PB_BQSR", "SAMPLE", bam, "CHROMOSOME", "ALL", "STATUS", fmt.Sprintf("FAILED- %v", tErr))
+				return "", tErr
+			}
+			if ok {
+				logged = markCompleted(logged, jlog, "BQSR", "BaseRecalibrator", bam)
+				logged = markCompleted(logged, jlog, "BQSR", "ApplyBQSR", bam)
+				markCompleted(logged, jlog, "BQSR", "PB_BQSR", bam)
+				return bqsrBam, nil
+			}
+			// Failed under --gpu auto: clear what it left and run the CPU steps.
+			for _, p := range []string{recalTable, bqsrBam, bqsrBam + ".bai", bqsrBam + ".crai"} {
+				_ = os.Remove(p)
+			}
+		}
 	}
 
 	// ----------------------------------- First Recalibration table ------------------------------------------------ //
@@ -244,6 +282,11 @@ func CreateKnownVariants(ref string, bam string, logFilePath string, gatkLogLeve
 		msg := fmt.Sprintf("HaplotypeCaller already completed for bam file: %s. Skipping ...\n\n---------------------------\n\n", bam)
 		slog.Info(msg)
 
+	} else if done, gErr := bootstrapHaplotypeCallerOnGPU(ref, bam, rawVCF, verbose); gErr != nil {
+		jlog.Error("BQSR", "PROGRAM", "HaplotypeCaller", "SAMPLE", bam, "CHROMOSOME", "ALL", "STATUS", fmt.Sprintf("FAILED - %v", gErr))
+		return []string{}, gErr
+	} else if done {
+		logged = markCompleted(logged, jlog, "BQSR", "HaplotypeCaller", bam)
 	} else {
 		cmdStrHap := fmt.Sprintf(`gatk HaplotypeCaller -R %s -I %s -O %s --tmp-dir %s`, ref, bam, rawVCF, WorkTmpDir(rawVCF))
 		fmt.Println(cmdStrHap)
