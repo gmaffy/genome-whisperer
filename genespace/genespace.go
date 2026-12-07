@@ -54,6 +54,9 @@ type Options struct {
 	Trait          string  // built-in profile name
 	MinConcordance float64 // 0 < x <= 1
 	PromoterLength int     // bp upstream of a gene attributed to it; 0 disables
+	// Tester, when set, scores each variant in place of genotype concordance
+	// (see VariantTester). Nil keeps genotype concordance.
+	Tester VariantTester
 }
 
 // ─── File helper ─────────────────────────────────────────────────────────────
@@ -680,8 +683,25 @@ type SNPTest struct {
 	Concordance float64 // 0-1, balanced between the R and S groups
 	Mode        string  // "DOM", "REC", "DOM/REC" or "" when untestable
 	Allele      string  // the allele that marks the resistant group
-	Testable    bool
+	// SusAllele is the allele that marks the susceptible group, when a
+	// VariantTester knows it. Genotype concordance leaves it empty.
+	SusAllele string
+	Testable  bool
 }
+
+// VariantTester scores one variant against the R/S split in place of
+// genotype concordance: for example a read-count test for pooled bulks, whose
+// diploid genotype calls are 0/1 at any allele frequency and so cannot show a
+// split. chrom is the window's chromosome and v the variant as read from the
+// table, R/S genotypes included.
+//
+// Concordance must lie in [0, 1]: it is compared with MinConcordance and
+// reported like genotype concordance. Allele and SusAllele may be allele
+// indices ("0" = REF, "1" = first ALT, ...) or allele bases. On a
+// multiallelic row the annotated effect counts only when SNPEFF_ALLELE is
+// Allele or SusAllele. Return Testable = false for a variant the tester
+// cannot score.
+type VariantTester func(chrom string, v Variant) SNPTest
 
 // testSNP tests a variant under both inheritance modes, for every allele seen
 // (the reference allele included, since the reference genome may itself be
@@ -1060,9 +1080,31 @@ func alleleSplitsRS(resGTs, susGTs []string, ref, alt, annAllele string, minConc
 	return best+1e-9 >= minConc
 }
 
+// testedAlleleAnnotated is alleleSplitsRS for a VariantTester: on a
+// multiallelic row the annotated allele (SNPEFF_ALLELE) must be the allele the
+// tester says marks R or S. Biallelic rows or rows without SNPEFF_ALLELE always
+// return true.
+func testedAlleleAnnotated(v Variant, t SNPTest) bool {
+	if v.AnnAllele == "" || !strings.Contains(v.ALT, ",") {
+		return true
+	}
+	alts := strings.Split(v.ALT, ",")
+	for i := range alts {
+		alts[i] = strings.TrimSpace(alts[i])
+	}
+	for _, a := range []string{t.Allele, t.SusAllele} {
+		if a != "" && resolveAlleleToken(a, v.REF, alts) == v.AnnAllele {
+			return true
+		}
+	}
+	return false
+}
+
 // scoreGene attributes variants to g and scores it. variants must be sorted.
+//
+// test scores each variant; nil means genotype concordance (testSNP).
 func scoreGene(g Gene, variants []Variant, minConc float64, promoter int,
-	desc string, prg *PrgHit, prof Profile) GeneSpaceRow {
+	desc string, prg *PrgHit, prof Profile, test func(Variant) SNPTest) GeneSpaceRow {
 
 	lo, hi := g.Start, g.Stop
 	switch g.Strand {
@@ -1086,8 +1128,13 @@ func scoreGene(g Gene, variants []Variant, minConc float64, promoter int,
 		if !upstream {
 			bodyVariants++
 		}
-		t := testSNP(v.ResGTs, v.SusGTs)
-		if !t.Testable {
+		var t SNPTest
+		if test != nil {
+			t = test(v)
+		} else {
+			t = testSNP(v.ResGTs, v.SusGTs)
+		}
+		if !t.Testable || math.IsNaN(t.Concordance) {
 			continue
 		}
 		maxTestableConc = max(maxTestableConc, t.Concordance)
@@ -1114,7 +1161,8 @@ func scoreGene(g Gene, variants []Variant, minConc float64, promoter int,
 			} else {
 				effLabel = fmt.Sprintf("other_gene (%s)", target)
 			}
-		case !alleleSplitsRS(v.ResGTs, v.SusGTs, v.REF, v.ALT, v.AnnAllele, minConc):
+		case test == nil && !alleleSplitsRS(v.ResGTs, v.SusGTs, v.REF, v.ALT, v.AnnAllele, minConc),
+			test != nil && !testedAlleleAnnotated(v, t):
 			// Multiallelic site where the annotated allele is not driving the R/S split.
 			s = 0
 			if v.Effect != "" {
@@ -1297,6 +1345,11 @@ func GeneSpace(opts Options) ([]GeneSpaceRow, string, error) {
 		return nil, "", fmt.Errorf("no genes found on %s between %d and %d in %s", opts.Chrom, opts.Start, opts.Stop, opts.GFF)
 	}
 
+	var test func(Variant) SNPTest
+	if opts.Tester != nil {
+		test = func(v Variant) SNPTest { return opts.Tester(opts.Chrom, v) }
+	}
+
 	bar := utils.NewBar(int64(len(genes)), "Scoring genes")
 	release := utils.AttachBar(bar)
 	rows := make([]GeneSpaceRow, 0, len(genes))
@@ -1319,7 +1372,7 @@ func GeneSpace(opts Options) ([]GeneSpaceRow, string, error) {
 				prg = &h
 			}
 		}
-		row := scoreGene(g, variants, opts.MinConcordance, opts.PromoterLength, desc, prg, prof)
+		row := scoreGene(g, variants, opts.MinConcordance, opts.PromoterLength, desc, prg, prof, test)
 		row.Chrom = opts.Chrom
 		rows = append(rows, row)
 		_ = bar.Add(1)

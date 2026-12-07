@@ -455,7 +455,7 @@ func TestBestConcordanceMatchesTopVariant(t *testing.T) {
 		},
 	}
 	prof, _ := GetProfile(DefaultProfile)
-	row := scoreGene(g, variants, 0.9, 0, "", nil, prof)
+	row := scoreGene(g, variants, 0.9, 0, "", nil, prof, nil)
 	if row.VariantScore != 3 || row.TopEffect != "missense_variant" {
 		t.Fatalf("unexpected top variant: %+v", row)
 	}
@@ -784,5 +784,98 @@ func TestTopVariantFieldsVariantsSheetAndTSV(t *testing.T) {
 	if tsvRow1[hdrIdx["Gene"]] != "nlr" || tsvRow1[hdrIdx["Top variant POS"]] != "1500" ||
 		tsvRow1[hdrIdx["Resistant allele"]] != "T" || tsvRow1[hdrIdx["AA change"]] != "p.Arg312Cys" {
 		t.Errorf("unexpected TSV row 1: %v", tsvRow1)
+	}
+}
+
+// Pooled bulks are 0/1 at any allele frequency, so genotype concordance cannot
+// see the split; a VariantTester scoring read counts can.
+func TestScoreGeneWithTester(t *testing.T) {
+	g := Gene{ID: "g1", Start: 1000, Stop: 2000, Strand: "+"}
+	variants := []Variant{{
+		POS: 1500, REF: "A", ALT: "G", Effect: "missense_variant", Impact: "MODERATE",
+		ResGTs: []string{"0/1"}, SusGTs: []string{"0/1"},
+	}}
+	prof, _ := GetProfile(DefaultProfile)
+
+	if row := scoreGene(g, variants, 0.9, 0, "", nil, prof, nil); row.NumConcordant != 0 {
+		t.Fatalf("genotype concordance should not split two 0/1 bulks: %+v", row)
+	}
+
+	split := func(Variant) SNPTest {
+		return SNPTest{Concordance: 0.95, Mode: "AF", Allele: "1", SusAllele: "0", Testable: true}
+	}
+	row := scoreGene(g, variants, 0.9, 0, "", nil, prof, split)
+	if row.NumConcordant != 1 || row.VariantScore != 3 || row.TopAllele != "G" || row.BestMode != "AF" {
+		t.Fatalf("tester split not used: %+v", row)
+	}
+	if abs(row.BestConcordance-0.95) > 1e-9 {
+		t.Errorf("BestConcordance = %v, want 0.95", row.BestConcordance)
+	}
+
+	for name, test := range map[string]func(Variant) SNPTest{
+		"untestable": func(Variant) SNPTest { return SNPTest{Concordance: 1, Testable: false} },
+		"below min":  func(Variant) SNPTest { return SNPTest{Concordance: 0.5, Allele: "1", Testable: true} },
+	} {
+		if row := scoreGene(g, variants, 0.9, 0, "", nil, prof, test); row.NumConcordant != 0 {
+			t.Errorf("%s: want no concordant variant, got %+v", name, row)
+		}
+	}
+}
+
+// On a multiallelic row the annotated effect counts only when SNPEFF_ALLELE is
+// the allele the tester says marks R or S.
+func TestScoreGeneTesterMultiallelic(t *testing.T) {
+	g := Gene{ID: "g1", Start: 1000, Stop: 2000, Strand: "+"}
+	variants := []Variant{{
+		POS: 1500, REF: "A", ALT: "C,G", AnnAllele: "G", Effect: "stop_gained", Impact: "HIGH",
+		ResGTs: []string{"0/2"}, SusGTs: []string{"0/1"},
+	}}
+	prof, _ := GetProfile(DefaultProfile)
+	for _, tc := range []struct {
+		name          string
+		allele, sus   string
+		wantScore     int
+		wantEffectHas string
+	}{
+		{"resistant allele annotated", "2", "0", 4, "stop_gained"},
+		{"susceptible allele annotated", "0", "2", 4, "stop_gained"},
+		{"other allele annotated", "1", "0", 0, "other_allele"},
+		{"susceptible allele unknown", "1", "", 0, "other_allele"},
+	} {
+		test := func(Variant) SNPTest {
+			return SNPTest{Concordance: 1, Allele: tc.allele, SusAllele: tc.sus, Testable: true}
+		}
+		row := scoreGene(g, variants, 0.9, 0, "", nil, prof, test)
+		if row.NumConcordant != 1 || row.VariantScore != tc.wantScore || !strings.Contains(row.TopEffect, tc.wantEffectHas) {
+			t.Errorf("%s: got score %d effect %q, want %d %q", tc.name, row.VariantScore, row.TopEffect, tc.wantScore, tc.wantEffectHas)
+		}
+	}
+}
+
+func TestGeneSpaceOptionsTester(t *testing.T) {
+	dir := t.TempDir()
+	gff := write(t, dir, "a.gff", "1\t.\tmRNA\t1000\t2000\t.\t+\t.\tID=g.1;Parent=g\n")
+	vt := write(t, dir, "v.tsv", strings.Join([]string{
+		"CHROM\tPOS\tREF\tALT\tHB.GT\tLB.GT\tSNPEFF_EFFECT\tSNPEFF_IMPACT",
+		"1\t1500\tA\tG\t0/1\t0/1\tmissense_variant\tMODERATE",
+	}, "\n"))
+	var calls []string
+	rows, _, err := GeneSpace(Options{
+		GFF: gff, VariantTable: vt, Chrom: "1", Start: 0, Stop: 5000,
+		ResLines: []string{"HB"}, SusLines: []string{"LB"}, OutDir: filepath.Join(dir, "out"),
+		MinConcordance: 0.9,
+		Tester: func(chrom string, v Variant) SNPTest {
+			calls = append(calls, chrom)
+			return SNPTest{Concordance: 0.97, Mode: "AF", Allele: "1", Testable: true}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 1 || calls[0] != "1" {
+		t.Fatalf("tester calls = %v, want one call on chrom 1", calls)
+	}
+	if len(rows) != 1 || rows[0].NumConcordant != 1 || rows[0].TopAllele != "G" {
+		t.Fatalf("unexpected rows: %+v", rows)
 	}
 }
