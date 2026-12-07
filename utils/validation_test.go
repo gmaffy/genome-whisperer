@@ -9,7 +9,7 @@ import (
 )
 
 func TestLimitedBufferCapsRetainedBytes(t *testing.T) {
-	lb := &limitedBuffer{max: 1024}
+	lb := NewLimitedBuffer(1024)
 	chunk := bytes.Repeat([]byte("A"), 4096)
 
 	for range 10 {

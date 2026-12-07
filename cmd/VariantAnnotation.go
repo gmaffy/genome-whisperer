@@ -1,80 +1,80 @@
 /*
-Copyright © 2025 NAME HERE <EMAIL ADDRESS>
+Copyright © 2025 Godwin Mafireyi (mafireyi@gmail.com)
 */
 package cmd
 
 import (
 	"fmt"
-	"log"
 	"os"
+	"strings"
 
 	"github.com/gmaffy/genome-whisperer/annotation"
-
+	"github.com/gmaffy/genome-whisperer/utils"
 	"github.com/spf13/cobra"
 )
 
-// VariantAnnotationCmd represents the VariantAnnotation command
+// VariantAnnotationCmd annotates one or more VCFs with snpEff and appends
+// optional PRG BLAST hits and functional gene descriptions.
 var VariantAnnotationCmd = &cobra.Command{
 	Use:   "VariantAnnotation",
 	Short: "Annotation of variants using snpEff",
-	Long:  `Annotation of variants using snpEff`,
+	Long:  `Annotation of variants using snpEff, with optional PRG BLAST hits and gene descriptions.`,
 	Example: `  genome-whisperer VariantAnnotation -V joint.filtered.vcf.gz --database squash_v1.1 \
       --prg SQUASHV1.1_PRG_TOP_HITS.txt
 
   # Several VCFs, with gene descriptions and BSA-seq columns
   genome-whisperer VariantAnnotation -V chr1.vcf.gz -V chr2.vcf.gz --database squash_v1.1 \
       --prg SQUASHV1.1_PRG_TOP_HITS.txt --gene-description-tsv desc.tsv --bsaseq`,
-	Run: func(cmd *cobra.Command, args []string) {
-		fmt.Println("variantAnnotation called")
-		vcfs, vErr := cmd.Flags().GetStringSlice("variant")
-		if vErr != nil {
-			fmt.Println("Error getting variant flag")
+	RunE: func(cmd *cobra.Command, args []string) error {
+		vcfs, err := cmd.Flags().GetStringSlice("variant")
+		if err != nil {
+			return err
 		}
-
-		db, dErr := cmd.Flags().GetString("database")
-		if dErr != nil {
-			fmt.Println("Error getting database flag")
+		db, err := cmd.Flags().GetString("database")
+		if err != nil {
+			return err
 		}
-
-		bsaseq, bErr := cmd.Flags().GetBool("bsaseq")
-		if bErr != nil {
-			fmt.Println("Error getting bsaseq flag")
-		}
-
-		desc, dErr := cmd.Flags().GetString("gene-description-tsv")
-		if dErr != nil {
-			fmt.Println("Error getting description flag")
-		}
-
-		prg, pErr := cmd.Flags().GetString("prg")
-		if pErr != nil {
-			fmt.Println("Error getting prg flag")
-		}
-
+		db = strings.TrimSpace(db)
 		if db == "" {
-			fmt.Println("Please provide database name with flag --database ")
-			return
+			return fmt.Errorf("a snpEff database is required: pass --database")
 		}
-
 		if len(vcfs) == 0 {
-			fmt.Println("Please provide at least one vcf file")
-			return
-		} else {
-			for i := range vcfs {
-				_, err := os.Stat(vcfs[i])
-				if err != nil {
-					fmt.Printf("Vcf file: %s is not a valid file path", vcfs[i])
-					log.Fatal(err)
-				}
+			return fmt.Errorf("provide at least one VCF file with --variant")
+		}
+		for _, v := range vcfs {
+			if _, sErr := os.Stat(v); sErr != nil {
+				return fmt.Errorf("variant file %s is not readable: %w", v, sErr)
 			}
 		}
 
-		err, snpEffTsvFiles := annotation.CreateSuperVcf(vcfs, db, bsaseq, desc, prg)
+		desc, err := cmd.Flags().GetString("gene-description-tsv")
 		if err != nil {
-			fmt.Println(err)
-			return
+			return err
 		}
-		fmt.Printf("SUPER VCFS created: %s\n---------------------\n\n", snpEffTsvFiles)
+		prg, err := cmd.Flags().GetString("prg")
+		if err != nil {
+			return err
+		}
+		snpOpts, err := snpEffOptions(cmd)
+		if err != nil {
+			return err
+		}
+
+		if depErr := utils.CheckDeps([]string{"snpEff", "java", "bcftools", "tabix"}); depErr != nil {
+			return fmt.Errorf("dependency check failed: %w", depErr)
+		}
+
+		inputs, err := annotation.PrepareSuperVcfInputs(db, desc, prg)
+		if err != nil {
+			return fmt.Errorf("annotation preflight failed: %w", err)
+		}
+
+		superVcfs, err := annotation.CreateSuperVcfWithInputs(vcfs, snpOpts, inputs)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("SUPER VCFS created: %v\n---------------------\n\n", superVcfs)
+		return nil
 	},
 }
 

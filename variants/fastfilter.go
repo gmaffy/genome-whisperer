@@ -966,12 +966,6 @@ const (
 	filterBatchMaxBytes = 8 << 20
 )
 
-type indexEntry struct {
-	chrom      string
-	beg, end   int
-	begV, endV vpos
-}
-
 type passRec struct {
 	chrom    string
 	beg, end int
@@ -1330,7 +1324,7 @@ func (f *fastFilterer) run(br *bufio.Reader, filteredVcf, rejectedVcf string) er
 					hfW.Reserve(len(rec))
 					beg := hfW.Pos()
 					hfW.Write(rec)
-					entries = append(entries, indexEntry{chrom: r.chrom, beg: r.beg, end: r.end, begV: beg, endV: hfW.Pos()})
+					entries = append(entries, indexEntry{Chrom: r.chrom, Beg: r.beg, End: r.end, BegV: beg, EndV: hfW.Pos()})
 				}
 			}
 		}

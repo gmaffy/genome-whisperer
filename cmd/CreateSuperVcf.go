@@ -16,12 +16,60 @@ import (
 )
 
 type superVcfRunConfig struct {
-	opts   variants.Options
-	db     string
-	bsaseq bool
-	desc   string
-	prg    string
-	deps   []string
+	opts       variants.Options
+	snpEffOpts annotation.SnpEffOptions
+	db         string
+	bsaseq     bool
+	desc       string
+	prg        string
+	deps       []string
+}
+
+// snpEffOptions reads the shared Stage 3 snpEff flags from cmd.
+func snpEffOptions(cmd *cobra.Command) (annotation.SnpEffOptions, error) {
+	flags := cmd.Flags()
+
+	bsaseq, err := flags.GetBool("bsaseq")
+	if err != nil {
+		return annotation.SnpEffOptions{}, err
+	}
+	verbose, err := flags.GetBool("verbose")
+	if err != nil {
+		return annotation.SnpEffOptions{}, err
+	}
+	skipVerify, err := flags.GetBool("skip-verification")
+	if err != nil {
+		return annotation.SnpEffOptions{}, err
+	}
+	threads, err := flags.GetInt("threads")
+	if err != nil {
+		return annotation.SnpEffOptions{}, err
+	}
+	noStats, err := flags.GetBool("no-snpeff-stats")
+	if err != nil {
+		return annotation.SnpEffOptions{}, err
+	}
+	canonical, err := flags.GetBool("canonical")
+	if err != nil {
+		return annotation.SnpEffOptions{}, err
+	}
+	udLen, err := flags.GetInt("up-down-stream-len")
+	if err != nil {
+		return annotation.SnpEffOptions{}, err
+	}
+	if udLen < 0 {
+		return annotation.SnpEffOptions{}, fmt.Errorf("--up-down-stream-len must be >= 0, got %d", udLen)
+	}
+
+	return annotation.SnpEffOptions{
+		BSAseq:          bsaseq,
+		Verbose:         verbose,
+		SkipVerify:      skipVerify,
+		NoStats:         noStats,
+		Canonical:       canonical,
+		UpDownStreamLen: udLen,
+		Threads:         threads,
+	}, nil
 }
 
 // CreateSuperVcfCmd runs the whole variant calling pipeline and then annotates
@@ -34,7 +82,7 @@ var CreateSuperVcfCmd = &cobra.Command{
 	Short: "Run variant calling end to end and annotate the result",
 	Long: `CreateSuperVcf
         - Runs the full variant calling pipeline: gVCF creation, merging and hard filtering
-        - Annotates the final VCF with snpEff
+        - Annotates the final VCF with snpEff (standard VCF ANN, parallelized across chromosomes when --threads > 1)
         - Adds gene descriptions (--gene-description-tsv) and PRG BLAST hits (--prg) when given
         - Takes input from the standard data directory (--data-dir), a config file
           (--config) or explicit bam paths (--bam)
@@ -80,7 +128,7 @@ if you need to tune individual SNP/INDEL annotation cutoffs.`,
 		// ----------------------------------- Annotation ---------------------------------------- //
 		color.Cyan("\n=============================== ANNOTATION ===============================\n\n")
 
-		superVcfs, aErr := annotation.CreateSuperVcfWithInputs([]string{finalVCF}, rc.bsaseq, annInputs)
+		superVcfs, aErr := annotation.CreateSuperVcfWithInputs([]string{finalVCF}, rc.snpEffOpts, annInputs)
 		if aErr != nil {
 			return fmt.Errorf("annotating %s: %w", finalVCF, aErr)
 		}
@@ -109,10 +157,11 @@ func parseCreateSuperVcfFlags(cmd *cobra.Command) (superVcfRunConfig, error) {
 		return superVcfRunConfig{}, fmt.Errorf("a snpEff database is required: pass --database")
 	}
 
-	bsaseq, err := flags.GetBool("bsaseq")
+	snpOpts, err := snpEffOptions(cmd)
 	if err != nil {
 		return superVcfRunConfig{}, err
 	}
+
 	desc, err := flags.GetString("gene-description-tsv")
 	if err != nil {
 		return superVcfRunConfig{}, err
@@ -152,12 +201,13 @@ func parseCreateSuperVcfFlags(cmd *cobra.Command) (superVcfRunConfig, error) {
 	}
 
 	return superVcfRunConfig{
-		opts:   opts,
-		db:     db,
-		bsaseq: bsaseq,
-		desc:   desc,
-		prg:    prg,
-		deps:   deps,
+		opts:       opts,
+		snpEffOpts: snpOpts,
+		db:         db,
+		bsaseq:     snpOpts.BSAseq,
+		desc:       desc,
+		prg:        prg,
+		deps:       deps,
 	}, nil
 }
 
@@ -168,20 +218,21 @@ func createSuperVcfDeps(caller, merger string) ([]string, error) {
 }
 
 // createSuperVcfDepsFor returns the external binaries CreateSuperVcf requires
-// for the given caller/merger combination. gatk is always required because the
-// annotation stage runs gatk VariantsToTable regardless of which caller ran;
-// samtools is required whenever BAM/CRAM verification is active.
+// for the given caller/merger combination. Annotation table extraction is pure Go
+// (no gatk VariantsToTable), so gatk is only required when calling or merging
+// with gatk. samtools is required whenever BAM/CRAM verification is active.
 func createSuperVcfDepsFor(caller, merger string, skipVerification bool) ([]string, error) {
 	caller = strings.ToLower(strings.TrimSpace(caller))
 	merger = strings.ToLower(strings.TrimSpace(merger))
 
-	deps := []string{"bcftools", "tabix", "snpEff", "java", "gatk"}
+	deps := []string{"bcftools", "tabix", "snpEff", "java"}
 	if !skipVerification {
 		deps = append(deps, "samtools")
 	}
 
 	switch caller {
 	case "gatk":
+		deps = append(deps, "gatk")
 		if merger != "gatk" && merger != "glnexus" {
 			return nil, fmt.Errorf("merger must be gatk or glnexus, got %q", merger)
 		}
@@ -194,7 +245,7 @@ func createSuperVcfDepsFor(caller, merger string, skipVerification bool) ([]stri
 		return nil, fmt.Errorf("caller must be gatk or deepvariant, got %q", caller)
 	}
 	if merger == "glnexus" {
-		deps = append(deps, "glnexus_cli", "bgzip")
+		deps = append(deps, "glnexus_cli")
 	}
 	return deps, nil
 }

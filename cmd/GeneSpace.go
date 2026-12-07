@@ -25,10 +25,9 @@ Each gene is scored on two independent axes and given a tier:
   A lead candidate · B strong · C plausible · D positional only
 
 Input is a superVCF table (from CreateSuperVcf / VariantAnnotation or GoBSAseq).
-Output is GeneSpace_<chrom>_<start>-<stop>.xlsx in --out-dir.
-
-Example:
-  genome-whisperer GeneSpace --gff genes.gff3 -V cohort_SUPER_VCF.tsv \
+Output is GeneSpace_<chrom>_<start>-<stop>.xlsx (GeneSpace, Concordant Variants,
+and Legend sheets) plus GeneSpace_<chrom>_<start>-<stop>.tsv in --out-dir.`,
+	Example: `  genome-whisperer GeneSpace --gff genes.gff3 -V cohort_SUPER_VCF.tsv \
     --chrom Chr04 --start 1200000 --stop 2400000 \
     --res-lines R1,R2,R3 --sus-lines S1,S2 \
     --prg SPECIES_PRG_TOP_HITS.txt --gene-description-tsv desc.tsv -o genespace`,

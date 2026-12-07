@@ -41,15 +41,21 @@ func parseSuperVcfArgs(t *testing.T, args ...string) (superVcfRunConfig, error) 
 }
 
 func TestCreateSuperVcfDeps(t *testing.T) {
-	t.Run("deepvariant requires gatk and samtools by default", func(t *testing.T) {
+	t.Run("deepvariant requires docker, glnexus_cli and samtools (no gatk)", func(t *testing.T) {
 		deps, err := createSuperVcfDeps("deepvariant", "glnexus")
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		for _, want := range []string{"bcftools", "tabix", "snpEff", "java", "gatk", "samtools", "docker", "glnexus_cli", "bgzip"} {
+		for _, want := range []string{"bcftools", "tabix", "snpEff", "java", "samtools", "docker", "glnexus_cli"} {
 			if !slices.Contains(deps, want) {
 				t.Errorf("deps %v missing %q", deps, want)
 			}
+		}
+		if slices.Contains(deps, "gatk") {
+			t.Errorf("deepvariant/glnexus must not require gatk now that table extraction is pure Go, got %v", deps)
+		}
+		if slices.Contains(deps, "bgzip") {
+			t.Errorf("glnexus merger pipes to bcftools view -O z and does not require bgzip, got %v", deps)
 		}
 	})
 
@@ -83,7 +89,7 @@ func TestCreateSuperVcfDeps(t *testing.T) {
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		for _, want := range []string{"glnexus_cli", "bgzip"} {
+		for _, want := range []string{"gatk", "glnexus_cli"} {
 			if !slices.Contains(deps, want) {
 				t.Errorf("deps %v missing %q", deps, want)
 			}
@@ -128,6 +134,46 @@ func TestParseCreateSuperVcfFlagsStage0Validation(t *testing.T) {
 		_, err := parseSuperVcfArgs(t, "--database", "squash_v1.1", "--min-gq", "0")
 		if err == nil || !strings.Contains(err.Error(), "--min-gq") {
 			t.Fatalf("expected --min-gq error, got: %v", err)
+		}
+	})
+
+	t.Run("rejects negative --up-down-stream-len", func(t *testing.T) {
+		_, err := parseSuperVcfArgs(t, "--database", "squash_v1.1", "--up-down-stream-len", "-10")
+		if err == nil || !strings.Contains(err.Error(), "--up-down-stream-len") {
+			t.Fatalf("expected --up-down-stream-len error, got: %v", err)
+		}
+	})
+
+	t.Run("wires snpEff options into SnpEffOptions", func(t *testing.T) {
+		rc, err := parseSuperVcfArgs(t,
+			"--database", "squash_v1.1",
+			"--no-snpeff-stats",
+			"--canonical",
+			"--up-down-stream-len", "2000",
+			"--threads", "6",
+			"--verbose",
+			"--bsaseq",
+		)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !rc.snpEffOpts.NoStats || !rc.snpEffOpts.Canonical || rc.snpEffOpts.UpDownStreamLen != 2000 {
+			t.Errorf("unexpected snpEff options: %+v", rc.snpEffOpts)
+		}
+		if rc.snpEffOpts.Threads != 6 || !rc.snpEffOpts.Verbose || !rc.snpEffOpts.BSAseq {
+			t.Errorf("expected threads/verbose/bsaseq propagated, got %+v", rc.snpEffOpts)
+		}
+	})
+
+	t.Run("sibling annotation commands use RunE", func(t *testing.T) {
+		if RunSnpEffCmd.RunE == nil || RunSnpEffCmd.Run != nil {
+			t.Error("RunSnpEffCmd should use RunE instead of Run")
+		}
+		if VariantAnnotationCmd.RunE == nil || VariantAnnotationCmd.Run != nil {
+			t.Error("VariantAnnotationCmd should use RunE instead of Run")
+		}
+		if AddGeneDescriptionsCmd.RunE == nil || AddGeneDescriptionsCmd.Run != nil {
+			t.Error("AddGeneDescriptionsCmd should use RunE instead of Run")
 		}
 	})
 

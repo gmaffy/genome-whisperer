@@ -163,6 +163,85 @@ func TestStreamVCFToBGZFAndTableCommitAndAbort(t *testing.T) {
 	}
 }
 
+func TestStreamVCFToBGZFAndTableBuildsInMemoryTBIWithoutExternalTools(t *testing.T) {
+	// Empty PATH proves commit(true, false) writes .tbi purely in-memory
+	// without spawning bcftools or tabix.
+	t.Setenv("PATH", "")
+
+	dir := t.TempDir()
+	vcfGz := filepath.Join(dir, "inmem.snpEff.vcf.gz")
+	tsv := filepath.Join(dir, "inmem.snpEff_EFF.tsv")
+
+	commit, _, err := StreamVCFToBGZFAndTable(strings.NewReader(vttFixture), vcfGz, tsv, VariantsToTableOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := commit(true, false); err != nil {
+		t.Fatalf("in-memory TBI commit failed: %v", err)
+	}
+
+	tbiFile, err := os.Open(vcfGz + ".tbi")
+	if err != nil {
+		t.Fatalf("expected .tbi written beside %s: %v", vcfGz, err)
+	}
+	defer tbiFile.Close()
+	gz, err := gzip.NewReader(tbiFile)
+	if err != nil {
+		t.Fatalf("opening .tbi gzip: %v", err)
+	}
+	defer gz.Close()
+	magic := make([]byte, 4)
+	if _, err := io.ReadFull(gz, magic); err != nil {
+		t.Fatalf("reading .tbi magic: %v", err)
+	}
+	if string(magic) != "TBI\x01" {
+		t.Fatalf("unexpected .tbi magic %q, want TBI\\x01", magic)
+	}
+
+	// Unsorted input cannot use in-memory TBI and with empty PATH must return an
+	// indexing error rather than silently succeeding without an index.
+	unsorted := "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n" +
+		"chr1\t200\t.\tA\tG\t30\tPASS\t.\tGT\t0/1\n" +
+		"chr1\t100\t.\tA\tG\t30\tPASS\t.\tGT\t0/1\n"
+	vcfGzBad := filepath.Join(dir, "unsorted.snpEff.vcf.gz")
+	tsvBad := filepath.Join(dir, "unsorted.snpEff_EFF.tsv")
+	commitBad, _, err := StreamVCFToBGZFAndTable(strings.NewReader(unsorted), vcfGzBad, tsvBad, VariantsToTableOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := commitBad(true, false); err == nil {
+		t.Fatal("expected error when indexing fails and no external indexer is on PATH")
+	}
+	if _, err := os.Stat(vcfGzBad); err == nil {
+		t.Fatal("failed index commit must not leave final VCF in place")
+	}
+}
+
+func TestVariantsToTableStreamAnnExpandAndOmitHeader(t *testing.T) {
+	in := "##fileformat=VCFv4.2\n" +
+		`##INFO=<ID=ANN,Number=.,Type=String,Description="ANN">` + "\n" +
+		"#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n" +
+		"chr1\t100\t.\tA\t*,G\t50\tPASS\tANN=G|missense_variant|MODERATE\tGT\t1/2\n"
+
+	got := streamTable(t, in, VariantsToTableOptions{
+		OmitHeader: true,
+		AnnExpand: func(dst, ann, eff []byte, alts [][]byte) []byte {
+			dst = append(dst, ann...)
+			dst = append(dst, '\t')
+			dst = append(dst, bytes.Join(alts, []byte("+"))...)
+			return dst
+		},
+		AnnExpandHeader: []string{"ANN_RAW", "ALTS"},
+	})
+	if len(got) != 1 {
+		t.Fatalf("expected 1 row with OmitHeader=true, got %d: %v", len(got), got)
+	}
+	want := "chr1\t100\tA\t*,G\t50\tMIXED\t*/G\tG|missense_variant|MODERATE\t*+G"
+	if got[0] != want {
+		t.Fatalf("row = %q, want %q", got[0], want)
+	}
+}
+
 func assertLines(t *testing.T, got, want []string) {
 	t.Helper()
 	if len(got) != len(want) {

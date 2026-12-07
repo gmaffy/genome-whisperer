@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/brentp/vcfgo"
@@ -457,15 +458,20 @@ func PrepareFasta(ref, aligner string, verbose bool) error {
 	return nil
 }
 
-// limitedBuffer retains up to max bytes written to it while always reporting a
+// LimitedBuffer retains up to max bytes written to it while always reporting a
 // full write to the caller, so a noisy child process's stderr pipe cannot block
 // or grow heap memory without bound.
-type limitedBuffer struct {
+type LimitedBuffer struct {
 	buf bytes.Buffer
 	max int
 }
 
-func (l *limitedBuffer) Write(p []byte) (int, error) {
+// NewLimitedBuffer creates a bounded byte buffer capped at maxBytes.
+func NewLimitedBuffer(maxBytes int) *LimitedBuffer {
+	return &LimitedBuffer{max: maxBytes}
+}
+
+func (l *LimitedBuffer) Write(p []byte) (int, error) {
 	origLen := len(p)
 	if l.max <= 0 {
 		return origLen, nil
@@ -480,7 +486,31 @@ func (l *limitedBuffer) Write(p []byte) (int, error) {
 	return origLen, nil
 }
 
-func (l *limitedBuffer) String() string { return l.buf.String() }
+func (l *LimitedBuffer) String() string { return l.buf.String() }
+
+// AvailableMemGB reports free RAM in GiB from /proc/meminfo's MemAvailable,
+// which unlike MemFree counts reclaimable page cache. Returns 0 when unavailable.
+func AvailableMemGB() int {
+	data, err := os.ReadFile("/proc/meminfo")
+	if err != nil {
+		return 0
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if !strings.HasPrefix(line, "MemAvailable:") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			return 0
+		}
+		kb, cErr := strconv.Atoi(fields[1])
+		if cErr != nil {
+			return 0
+		}
+		return kb / (1024 * 1024)
+	}
+	return 0
+}
 
 // RunExec executes program directly with args (no shell interpolation). When
 // verbose is true, stdout and stderr stream through LogWriter() so active
@@ -500,7 +530,7 @@ func RunExec(verbose bool, program string, args ...string) error {
 		return nil
 	}
 
-	stderr := &limitedBuffer{max: 64 << 10}
+	stderr := NewLimitedBuffer(64 << 10)
 	cmd.Stdout = io.Discard
 	cmd.Stderr = stderr
 	if err := cmd.Run(); err != nil {
@@ -596,7 +626,7 @@ func runValidation(verbose bool, program string, args ...string) error {
 		Printf("\n-------------------------------------------------------------------\n%s %s\n------------------------------------------------------------------\n\n", program, strings.Join(args, " "))
 	}
 	cmd := exec.Command(program, args...)
-	stderr := &limitedBuffer{max: 64 << 10}
+	stderr := NewLimitedBuffer(64 << 10)
 	cmd.Stdout = io.Discard
 	cmd.Stderr = stderr
 	if err := cmd.Run(); err != nil {

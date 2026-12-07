@@ -1,6 +1,7 @@
 package genespace
 
 import (
+	"compress/gzip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -310,5 +311,478 @@ func TestGeneSpaceErrors(t *testing.T) {
 	// No PRG or description file is fine.
 	if _, _, err := GeneSpace(base); err != nil {
 		t.Errorf("optional inputs: %v", err)
+	}
+}
+
+func TestImpactScoreSequenceOntology(t *testing.T) {
+	cases := []struct {
+		impact, effect string
+		upstream       bool
+		want           int
+	}{
+		// Standard SnpEff INFO/ANN Sequence Ontology terms
+		{"LOW", "synonymous_variant", false, 0},
+		{"LOW", "start_retained_variant", false, 0},
+		{"LOW", "stop_retained_variant", false, 0},
+		{"LOW", "synonymous_variant&stop_retained_variant", false, 0},
+		{"LOW", "synonymous_variant&splice_region_variant", false, 2},
+		{"LOW", "splice_region_variant&intron_variant", false, 2},
+		{"HIGH", "stop_gained", false, 4},
+		{"HIGH", "frameshift_variant", false, 4},
+		{"HIGH", "splice_acceptor_variant&intron_variant", false, 4},
+		{"MODERATE", "missense_variant", false, 3},
+		{"MODERATE", "missense_variant&splice_region_variant", false, 3},
+		{"MODERATE", "disruptive_inframe_deletion", false, 3},
+		{"MODIFIER", "5_prime_UTR_variant", false, 2},
+		{"MODIFIER", "3_prime_UTR_variant", false, 2},
+		{"MODIFIER", "upstream_gene_variant", false, 1},
+		{"MODIFIER", "downstream_gene_variant", false, 0},
+		{"MODIFIER", "intron_variant", false, 0},
+		{"MODIFIER", "intergenic_region", false, 0},
+		// Without impact column: derived purely from SO / compound effect terms
+		{"", "frameshift_variant&stop_gained", false, 4},
+		{"", "missense_variant&splice_region_variant", false, 3},
+		{"", "5_prime_UTR_premature_start_codon_gain_variant", false, 2},
+		{"", "upstream_gene_variant", false, 1},
+		// Promoter-window cap still overrides body impact
+		{"HIGH", "stop_gained", true, 1},
+	}
+	for _, c := range cases {
+		if got := impactScore(c.impact, c.effect, c.upstream); got != c.want {
+			t.Errorf("impactScore(%q, %q, %v) = %d, want %d", c.impact, c.effect, c.upstream, got, c.want)
+		}
+	}
+}
+
+func TestOverlappingGeneAttribution(t *testing.T) {
+	dir := t.TempDir()
+	// geneA and geneB overlap on Chr1 (1000-2000 and 1200-2500).
+	// Variant at 1500 is stop_gained annotated specifically to geneA (Name=RPP_A).
+	// geneB must NOT receive geneA's HIGH impact score or Tier A.
+	gff := write(t, dir, "a.gff3", strings.Join([]string{
+		"Chr1\t.\tgene\t1000\t2000\t.\t+\t.\tID=gene:geneA;Name=RPP_A",
+		"Chr1\t.\tmRNA\t1000\t2000\t.\t+\t.\tID=transcript:geneA.1;Parent=gene:geneA",
+		"Chr1\t.\tgene\t1200\t2500\t.\t-\t.\tID=gene:geneB;Name=NLR_B",
+		"Chr1\t.\tmRNA\t1200\t2500\t.\t-\t.\tID=transcript:geneB.1;Parent=gene:geneB",
+	}, "\n"))
+	vt := write(t, dir, "v.tsv", strings.Join([]string{
+		"CHROM\tPOS\tREF\tALT\tR1.GT\tR2.GT\tS1.GT\tS2.GT\tSNPEFF_ALLELE\tSNPEFF_EFFECT\tSNPEff_IMPACT\tSNPEFF_GENE_NAME\tSNPEFF_TRANSCRIPT_ID",
+		"Chr1\t1500\tC\tT\tT/T\tT/T\tC/C\tC/C\tT\tstop_gained\tHIGH\tRPP_A\tgeneA.1",
+	}, "\n"))
+	desc := write(t, dir, "d.tsv", strings.Join([]string{
+		"gene:geneA\tdisease resistance protein RPP13",
+		"gene:geneB\tdisease resistance protein RPP13",
+	}, "\n"))
+
+	rows, _, err := GeneSpace(Options{
+		GFF: gff, VariantTable: vt, Chrom: "Chr1", Start: 0, Stop: 5000,
+		ResLines: []string{"R1", "R2"}, SusLines: []string{"S1", "S2"},
+		DescFile: desc, OutDir: filepath.Join(dir, "out"),
+		MinConcordance: 0.9, PromoterLength: 0,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	byGene := map[string]GeneSpaceRow{}
+	for _, r := range rows {
+		byGene[r.Gene] = r
+	}
+	if byGene["gene:geneA"].VariantScore != 4 || byGene["gene:geneA"].Tier.Code != "A" {
+		t.Errorf("geneA should get HIGH/Tier A via Name alias, got %+v", byGene["gene:geneA"])
+	}
+	if byGene["gene:geneB"].VariantScore != 0 || byGene["gene:geneB"].Tier.Code == "A" {
+		t.Errorf("geneB must not inherit geneA's HIGH impact, got %+v", byGene["gene:geneB"])
+	}
+	if !strings.Contains(byGene["gene:geneB"].TopEffect, "other_gene") {
+		t.Errorf("geneB TopEffect should indicate other_gene, got %q", byGene["gene:geneB"].TopEffect)
+	}
+}
+
+func TestMultiallelicAlleleMismatch(t *testing.T) {
+	dir := t.TempDir()
+	gff := write(t, dir, "a.gff3", strings.Join([]string{
+		"Chr1\t.\tmRNA\t1000\t2000\t.\t+\t.\tID=g1.1;Parent=g1",
+		"Chr1\t.\tmRNA\t3000\t4000\t.\t+\t.\tID=g2.1;Parent=g2",
+		"Chr1\t.\tmRNA\t5000\t6000\t.\t+\t.\tID=g3.1;Parent=g3",
+	}, "\n"))
+	// g1: multiallelic A->G,T, SNPEFF_ALLELE=G (stop_gained), but R/S splits on T vs A (G absent) -> score 0
+	// g2: multiallelic A->G,T, SNPEFF_ALLELE=G (stop_gained), R=A/A, S=G/G (ref resistant, S has stop_gained G) -> score 4
+	// g3: numeric GT multiallelic A->G,T, SNPEFF_ALLELE=G, R=2/2 (T/T), S=0/0 (A/A) -> score 0
+	vt := write(t, dir, "v.tsv", strings.Join([]string{
+		"CHROM\tPOS\tREF\tALT\tR1.GT\tR2.GT\tS1.GT\tS2.GT\tSNPEFF_ALLELE\tSNPEFF_EFFECT\tSNPEff_IMPACT\tSNPEFF_GENE_NAME",
+		"Chr1\t1500\tA\tG,T\tT/T\tT/T\tA/A\tA/A\tG\tstop_gained\tHIGH\tg1",
+		"Chr1\t3500\tA\tG,T\tA/A\tA/A\tG/G\tG/G\tG\tstop_gained\tHIGH\tg2",
+		"Chr1\t5500\tA\tG,T\t2/2\t2/2\t0/0\t0/0\tG\tstop_gained\tHIGH\tg3",
+	}, "\n"))
+
+	rows, _, err := GeneSpace(Options{
+		GFF: gff, VariantTable: vt, Chrom: "Chr1", Start: 0, Stop: 7000,
+		ResLines: []string{"R1", "R2"}, SusLines: []string{"S1", "S2"},
+		OutDir: filepath.Join(dir, "out"), MinConcordance: 0.9, PromoterLength: 0,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	byGene := map[string]GeneSpaceRow{}
+	for _, r := range rows {
+		byGene[r.Gene] = r
+	}
+	if byGene["g1"].VariantScore != 0 || !strings.Contains(byGene["g1"].TopEffect, "other_allele") {
+		t.Errorf("g1 should reject non-annotated ALT allele T, got %+v", byGene["g1"])
+	}
+	if byGene["g2"].VariantScore != 4 {
+		t.Errorf("g2 should accept reciprocal split where S carries stop_gained G, got %+v", byGene["g2"])
+	}
+	if byGene["g3"].VariantScore != 0 || !strings.Contains(byGene["g3"].TopEffect, "other_allele") {
+		t.Errorf("g3 should reject numeric ALT index 2 when SNPEFF_ALLELE=G (index 1), got %+v", byGene["g3"])
+	}
+}
+
+func TestBestConcordanceMatchesTopVariant(t *testing.T) {
+	// Gene has an intronic variant with 1.0 concordance and a missense variant with 0.9 concordance.
+	// BestConcordance must match the reported top concordant variant (missense: 0.9), not the intron (1.0).
+	g := Gene{ID: "g1", Start: 1000, Stop: 2000, Strand: "+"}
+	variants := []Variant{
+		{
+			POS: 1200, Effect: "intron_variant", Impact: "MODIFIER",
+			ResGTs: []string{"1/1", "1/1", "1/1", "1/1", "1/1"},
+			SusGTs: []string{"0/0", "0/0", "0/0", "0/0", "0/0"},
+		},
+		{
+			POS: 1500, Effect: "missense_variant", Impact: "MODERATE",
+			ResGTs: []string{"1/1", "1/1", "1/1", "1/1", "0/0"}, // 4/5 = 0.8
+			SusGTs: []string{"0/0", "0/0", "0/0", "0/0", "0/0"}, // 5/5 = 1.0 -> mean 0.9
+		},
+	}
+	prof, _ := GetProfile(DefaultProfile)
+	row := scoreGene(g, variants, 0.9, 0, "", nil, prof)
+	if row.VariantScore != 3 || row.TopEffect != "missense_variant" {
+		t.Fatalf("unexpected top variant: %+v", row)
+	}
+	if abs(row.BestConcordance-0.9) > 1e-9 {
+		t.Errorf("BestConcordance = %v, want 0.9 (matching missense variant, not 1.0 intron)", row.BestConcordance)
+	}
+}
+
+func TestSampleListDuplicatesAndOverlap(t *testing.T) {
+	dir := t.TempDir()
+	gff := write(t, dir, "a.gff3", "1\t.\tmRNA\t1\t10\t.\t+\t.\tID=a.1;Parent=a\n")
+	vt := write(t, dir, "v.tsv", "CHROM\tPOS\tR1.GT\tR2.GT\tS1.GT\n1\t5\t1/1\t1/1\t0/0\n")
+	base := Options{
+		GFF: gff, VariantTable: vt, Chrom: "1", Stop: 100,
+		ResLines: []string{"R1", "R2"}, SusLines: []string{"S1"},
+		OutDir: dir, MinConcordance: 0.9,
+	}
+
+	dupRes := base
+	dupRes.ResLines = []string{"R1", "R1.GT"}
+	if _, _, err := GeneSpace(dupRes); err == nil || !strings.Contains(err.Error(), "duplicate") {
+		t.Errorf("expected duplicate error in --res-lines, got %v", err)
+	}
+
+	overlap := base
+	overlap.ResLines = []string{"R1", "S1"}
+	overlap.SusLines = []string{"S1"}
+	if _, _, err := GeneSpace(overlap); err == nil || !strings.Contains(err.Error(), "both --res-lines and --sus-lines") {
+		t.Errorf("expected overlap error between res and sus lines, got %v", err)
+	}
+}
+
+func TestLoadGenesGzipAndGeneOnlyFeatures(t *testing.T) {
+	dir := t.TempDir()
+	content := strings.Join([]string{
+		"##gff-version 3",
+		"1\t.\tgene\t100\t400\t.\t+\t.\tID=g1;Name=RPP1",
+		"1\t.\tmRNA\t120\t380\t.\t+\t.\tID=g1.1;Parent=g1",
+		"1\t.\tgene\t500\t700\t.\t-\t.\tID=lnc1;Name=LNCRNA1",
+	}, "\r\n") + "\r\n"
+
+	gzPath := filepath.Join(dir, "genes.gff3.gz")
+	f, err := os.Create(gzPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gw := gzip.NewWriter(f)
+	if _, err := gw.Write([]byte(content)); err != nil {
+		t.Fatal(err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	genes, err := loadGenes(gzPath, "1", 0, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(genes) != 2 {
+		t.Fatalf("expected both mRNA-backed g1 and gene-only lnc1, got %+v", genes)
+	}
+	if genes[0].ID != "g1" || genes[0].Start != 100 || genes[0].Stop != 400 || len(genes[0].Aliases) == 0 || genes[0].Aliases[0] != "RPP1" {
+		t.Errorf("g1 bounds/aliases not merged from gene row: %+v", genes[0])
+	}
+	if genes[1].ID != "lnc1" || genes[1].Start != 500 || genes[1].Stop != 700 {
+		t.Errorf("gene-only feature lnc1 dropped or wrong: %+v", genes[1])
+	}
+}
+
+func TestGeneDescMapAndPrgMapHardened(t *testing.T) {
+	dir := t.TempDir()
+	descPath := write(t, dir, "desc.tsv", strings.Join([]string{
+		"# comment line",
+		"GeneID\tDescription",
+		"g1\tNBS-LRR protein\tdisease resistance domain",
+		"g1\tCC-NBS-LRR",
+		"g1\tCC-NBS-LRR",
+	}, "\r\n")+"\r\n")
+
+	descs, err := geneDescMap(descPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, hasHdr := descs["GeneID"]; hasHdr {
+		t.Errorf("header row should have been skipped: %+v", descs)
+	}
+	wantDesc := "NBS-LRR protein; disease resistance domain; CC-NBS-LRR"
+	if descs["g1"] != wantDesc {
+		t.Errorf("geneDescMap[g1] = %q, want %q", descs["g1"], wantDesc)
+	}
+
+	prgPath := write(t, dir, "prg.tsv", strings.Join([]string{
+		"QseqID\tQlen\tSseqID\tSlen\tPercIdent\tLength\tEval\tBitscore",
+		"g1.1\t900\thit1\t900\t65\t800\t0\t950",
+		"g1.1\t900\thit2\t900\t88\t890\t0\t1650",
+		"g1.1\t900\thit3\t900\t70\t850\t0\t1200",
+	}, "\r\n")+"\r\n")
+
+	prgs, err := genePrgMap(prgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prgs["g1.1"].Bitscore != 1650 || prgs["g1.1"].PercIdent != 88 {
+		t.Errorf("Eval==0 tie should pick highest Bitscore (1650), got %+v", prgs["g1.1"])
+	}
+}
+
+func TestProfileUpgradesAndFalsePositiveVetoes(t *testing.T) {
+	p, err := GetProfile(DefaultProfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		desc             string
+		strong, weak, tf bool
+	}{
+		// False-positive vetoes
+		{"DELLA protein RGA", false, false, false},
+		{"heterotrimeric G-protein alpha subunit RGA1", false, false, false},
+		{"DNA repair protein NBS1 (Nijmegen breakage syndrome)", false, false, false},
+		{"proline-rich protein PR1", false, false, false},
+		{"26S proteasome regulatory subunit PR2", false, false, false},
+		{"ribosomal-like protein RLP1", false, false, false},
+		{"LRR receptor-like serine/threonine-protein kinase BRI1", false, false, false},
+		{"CLAVATA1 LRR receptor-like kinase", false, false, false},
+
+		// Expanded R-gene & S-gene recall
+		{"resistance gene analog RGA2", true, false, false},
+		{"TMV resistance protein N-like", true, false, false},
+		{"wheat tandem kinase WTK1", true, false, false},
+		{"eukaryotic translation initiation factor 4G", true, false, false},
+		{"powdery mildew resistant 4 (PMR4)", true, false, false},
+		{"G-type lectin S-receptor-like serine/threonine-protein kinase", false, true, false},
+		{"cysteine-rich receptor-like protein kinase 10", false, true, false},
+		{"wall-associated kinase 2", false, true, false},
+
+		// Pfam / InterPro domain ID recognition
+		{"hypothetical protein; PF00931; PF00560", true, false, false},
+		{"uncharacterized protein IPR000157", true, false, false},
+		{"hypothetical protein; PF07714; PF13855", true, false, false},
+		{"hypothetical protein; PF03094", true, false, false},
+		{"uncharacterized protein PF01476 PF00069", true, false, false},
+	}
+	for _, c := range cases {
+		s, w, f := matchTerms(p.Strong, c.desc), matchTerms(p.Weak, c.desc), matchTerms(p.TF, c.desc)
+		if (len(s) > 0) != c.strong || (len(w) > 0) != c.weak || (len(f) > 0) != c.tf {
+			t.Errorf("%q: got strong=%v weak=%v tf=%v, want (%v,%v,%v)",
+				c.desc, s, w, f, c.strong, c.weak, c.tf)
+		}
+	}
+}
+
+func TestPrgSubjectCoverageAndMinLength(t *testing.T) {
+	dir := t.TempDir()
+	prgPath := write(t, dir, "prg.tsv", strings.Join([]string{
+		"QseqID\tQlen\tSseqID\tSlen\tPercIdent\tLength\tEval\tBitscore",
+		// Short 120aa fragment (100% query cov, 12% subj cov, len < 150) -> must fail Pass()
+		"frag.1\t120\tPRG1\t1000\t90\t120\t1e-60\t220",
+		// Partial LRR-only cross-hit (83% query cov, 22.7% subj cov) -> must fail Pass()
+		"lrr_only.1\t300\tPRG2\t1100\t55\t250\t1e-40\t190",
+		// Full-length NLR hit (88.9% query cov, 84.2% subj cov, len 800) -> passes
+		"nlr.1\t900\tPRG3\t950\t62\t800\t1e-120\t900",
+		// Same query has a lower-E fragment hit AND a passing full-length hit -> passing hit wins
+		"iso.1\t900\tPRG4\t2000\t95\t140\t1e-80\t260",
+		"iso.1\t900\tPRG5\t950\t60\t750\t1e-50\t600",
+	}, "\n"))
+
+	prgs, err := genePrgMap(prgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prgs["frag.1"].Pass() {
+		t.Errorf("short fragment hit should not pass: %+v", prgs["frag.1"])
+	}
+	if functionScore(ptr(prgs["frag.1"]), nil, nil, nil) != 1 {
+		t.Errorf("fragment hit should earn weak FunctionScore=1")
+	}
+	if prgs["lrr_only.1"].Pass() {
+		t.Errorf("low subject-coverage hit should not pass: %+v", prgs["lrr_only.1"])
+	}
+	if !prgs["nlr.1"].Pass() {
+		t.Errorf("full-length NLR hit should pass: %+v", prgs["nlr.1"])
+	}
+	if !prgs["iso.1"].Pass() || prgs["iso.1"].Length != 750 {
+		t.Errorf("passing full-length hit should beat lower-Eval non-passing fragment: %+v", prgs["iso.1"])
+	}
+}
+
+func ptr(h PrgHit) *PrgHit { return &h }
+
+func TestClassifyGT(t *testing.T) {
+	cases := []struct {
+		gt, ref, want string
+	}{
+		{"A/A", "A", "REF"},
+		{"0/0", "A", "REF"},
+		{"0|0", "A", "REF"},
+		{"A/G", "A", "HET"},
+		{"0/1", "A", "HET"},
+		{"1|0", "A", "HET"},
+		{"G/G", "A", "ALT"},
+		{"1/1", "A", "ALT"},
+		{"ATG/A", "ATG", "HET"},
+		{"A/A", "ATG", "ALT"},
+		{"./.", "A", "MISS"},
+		{".", "A", "MISS"},
+		{"", "A", "MISS"},
+	}
+	for _, c := range cases {
+		if got := classifyGT(c.gt, c.ref); got != c.want {
+			t.Errorf("classifyGT(%q, %q) = %q, want %q", c.gt, c.ref, got, c.want)
+		}
+	}
+}
+
+func TestTopVariantFieldsVariantsSheetAndTSV(t *testing.T) {
+	dir := t.TempDir()
+	gff := write(t, dir, "a.gff3", strings.Join([]string{
+		"Chr04\t.\tmRNA\t1000\t2000\t.\t+\t.\tID=nlr.1;Parent=nlr",
+		"Chr04\t.\tmRNA\t5000\t6000\t.\t+\t.\tID=prom.1;Parent=prom",
+		"Chr04\t.\tmRNA\t8000\t9000\t.\t+\t.\tID=quiet.1;Parent=quiet",
+	}, "\n"))
+	vt := write(t, dir, "v.tsv", strings.Join([]string{
+		"CHROM\tPOS\tREF\tALT\tR1.GT\tR2.GT\tS1.GT\tS2.GT\tSNPEFF_ALLELE\tSNPEFF_EFFECT\tSNPEff_IMPACT\tSNPEFF_AMINO_ACID_CHANGE\tSNPEFF_GENE_NAME",
+		"Chr04\t1200\tA\tG\tG/G\tG/G\tA/A\tA/A\tG\tintron_variant\tMODIFIER\tNA\tnlr",
+		"Chr04\t1500\tC\tT\tT/T\tC/T\tC/C\tC/C\tT\tmissense_variant\tMODERATE\tp.Arg312Cys\tnlr",
+		// Upstream promoter variant for prom (must NOT carry AA change onto prom)
+		"Chr04\t4500\tG\tA\t1/1\t1/1\t0/0\t0/0\tA\tstop_gained\tHIGH\tp.Gln10*\tother",
+	}, "\n"))
+	desc := write(t, dir, "d.tsv", "nlr\tdisease resistance protein RPP13\n")
+
+	rows, xlsxPath, err := GeneSpace(Options{
+		GFF: gff, VariantTable: vt, Chrom: "Chr04", Start: 0, Stop: 10000,
+		ResLines: []string{"R1", "R2"}, SusLines: []string{"S1", "S2"},
+		DescFile: desc, OutDir: filepath.Join(dir, "out"),
+		MinConcordance: 0.9, PromoterLength: 2000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	byGene := map[string]GeneSpaceRow{}
+	for _, r := range rows {
+		byGene[r.Gene] = r
+	}
+	nlr := byGene["nlr"]
+	if nlr.Chrom != "Chr04" || nlr.TopPos != 1500 || nlr.TopAllele != "T" || nlr.TopAAChange != "p.Arg312Cys" {
+		t.Errorf("nlr top variant fields wrong: %+v", nlr)
+	}
+	if len(nlr.ConcordantVariants) != 2 || nlr.ConcordantVariants[0].POS != 1500 || nlr.ConcordantVariants[1].POS != 1200 {
+		t.Errorf("nlr concordant variants should be ordered missense (1500) then intron (1200), got %+v", nlr.ConcordantVariants)
+	}
+	prom := byGene["prom"]
+	// Numeric 1/1 on G->A resolves to nucleotide allele "A"; upstream must not inherit other gene's AA change.
+	if prom.TopPos != 4500 || prom.TopAllele != "A" || prom.TopAAChange != "" {
+		t.Errorf("prom top variant fields wrong: %+v", prom)
+	}
+	quiet := byGene["quiet"]
+	if quiet.TopPos != 0 || quiet.TopAllele != "" || quiet.TopAAChange != "" {
+		t.Errorf("quiet should have empty top variant fields: %+v", quiet)
+	}
+
+	// Verify Excel workbook sheets: GeneSpace, Concordant Variants, Legend.
+	f, err := excelize.OpenFile(xlsxPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	gsRows, err := f.GetRows("GeneSpace")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hdrIdx := map[string]int{}
+	for i, h := range gsRows[0] {
+		hdrIdx[h] = i
+	}
+	for _, wantCol := range []string{"Chrom", "Start", "Stop", "Top variant POS", "Resistant allele", "AA change"} {
+		if _, ok := hdrIdx[wantCol]; !ok {
+			t.Fatalf("GeneSpace sheet missing column %q (got %v)", wantCol, gsRows[0])
+		}
+	}
+	// Row 1 is nlr (Tier A).
+	if gsRows[1][hdrIdx["Gene"]] != "nlr" ||
+		gsRows[1][hdrIdx["Chrom"]] != "Chr04" ||
+		gsRows[1][hdrIdx["Top variant POS"]] != "1500" ||
+		gsRows[1][hdrIdx["Resistant allele"]] != "T" ||
+		gsRows[1][hdrIdx["AA change"]] != "p.Arg312Cys" {
+		t.Errorf("unexpected nlr Excel row: %v", gsRows[1])
+	}
+
+	varRows, err := f.GetRows("Concordant Variants")
+	if err != nil {
+		t.Fatalf("Concordant Variants sheet missing: %v", err)
+	}
+	// Header + 2 nlr variants + 1 prom variant = 4 rows.
+	if len(varRows) != 4 {
+		t.Fatalf("Concordant Variants rows = %d, want 4 (%v)", len(varRows), varRows)
+	}
+	wantVarTail := []string{"R1.GT", "R2.GT", "S1.GT", "S2.GT"}
+	gotTail := varRows[0][len(varRows[0])-4:]
+	for i := range wantVarTail {
+		if gotTail[i] != wantVarTail[i] {
+			t.Errorf("Concordant Variants GT header tail = %v, want %v", gotTail, wantVarTail)
+			break
+		}
+	}
+	if varRows[1][0] != "nlr" || varRows[1][3] != "1500" || varRows[1][11] != "p.Arg312Cys" || varRows[1][13] != "T/T" {
+		t.Errorf("unexpected first Concordant Variants row: %v", varRows[1])
+	}
+
+	// Verify companion TSV exists and matches GeneSpace sheet.
+	tsvPath := strings.TrimSuffix(xlsxPath, ".xlsx") + ".tsv"
+	rawTSV, err := os.ReadFile(tsvPath)
+	if err != nil {
+		t.Fatalf("companion TSV missing at %s: %v", tsvPath, err)
+	}
+	tsvLines := strings.Split(strings.TrimSpace(string(rawTSV)), "\n")
+	if len(tsvLines) != 4 {
+		t.Fatalf("TSV lines = %d, want 4", len(tsvLines))
+	}
+	tsvRow1 := strings.Split(tsvLines[1], "\t")
+	if tsvRow1[hdrIdx["Gene"]] != "nlr" || tsvRow1[hdrIdx["Top variant POS"]] != "1500" ||
+		tsvRow1[hdrIdx["Resistant allele"]] != "T" || tsvRow1[hdrIdx["AA change"]] != "p.Arg312Cys" {
+		t.Errorf("unexpected TSV row 1: %v", tsvRow1)
 	}
 }

@@ -16,7 +16,7 @@ var AddPrgCmd = &cobra.Command{
 	Use:   "AddPrg",
 	Short: "Adds protein hits stats  to the PRG",
 	Long:  `Takes blast output and adds protein hits stats to the PRG`,
-	Example: `  # Add PRG hit columns (PercIdent, QLEN/MATCH_LEN, Eval) to a snpEff table
+	Example: `  # Add PRG hit columns (PercIdent, MATCH_LEN/QLEN, Eval) to a snpEff table
   genome-whisperer AddPrg -V joint.snpEff_EFF.tsv --prg SQUASHV1.1_PRG_TOP_HITS.txt`,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		fmt.Println("Adding PRG blast hits to vcf files ................")
@@ -51,7 +51,7 @@ var AddPrgCmd = &cobra.Command{
 			}
 		}
 
-		if err, _ := annotation.AddPrg(vcfs, prgFile, bsaseq); err != nil {
+		if _, err := annotation.AddPrg(vcfs, prgFile, bsaseq); err != nil {
 			return err
 		}
 		return nil

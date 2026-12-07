@@ -12,6 +12,7 @@ package genespace
 
 import (
 	"bufio"
+	"compress/gzip"
 	"encoding/csv"
 	"fmt"
 	"io"
@@ -32,9 +33,11 @@ import (
 // PRG hit thresholds for a hit to count as a real PRG match. Weaker hits still
 // earn a function score of 1.
 const (
-	PrgMinIdentity = 40.0  // percent identity
-	PrgMinCoverage = 60.0  // alignment length as a percent of query length
-	PrgMaxEvalue   = 1e-10 // e-value
+	PrgMinIdentity        = 40.0  // percent identity
+	PrgMinCoverage        = 60.0  // alignment length as a percent of query length
+	PrgMinSubjectCoverage = 50.0  // alignment length as a percent of subject length
+	PrgMinAlignLen        = 150   // minimum aligned residues (aa) to reject short motif/fragment hits
+	PrgMaxEvalue          = 1e-10 // e-value
 )
 
 // Options configures a GeneSpace run.
@@ -53,6 +56,61 @@ type Options struct {
 	PromoterLength int     // bp upstream of a gene attributed to it; 0 disables
 }
 
+// ─── File helper ─────────────────────────────────────────────────────────────
+
+type gzipReadCloser struct {
+	gz *gzip.Reader
+	f  *os.File
+}
+
+func (g *gzipReadCloser) Read(p []byte) (int, error) { return g.gz.Read(p) }
+
+func (g *gzipReadCloser) Close() error {
+	err1 := g.gz.Close()
+	err2 := g.f.Close()
+	if err1 != nil {
+		return err1
+	}
+	return err2
+}
+
+// openMaybeGzip opens a plain or gzip-compressed file (detected by magic bytes).
+func openMaybeGzip(path string) (io.ReadCloser, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	var magic [2]byte
+	n, err := io.ReadFull(f, magic[:])
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		_ = f.Close()
+		return nil, err
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if n == 2 && magic[0] == 0x1f && magic[1] == 0x8b {
+		gz, err := gzip.NewReader(f)
+		if err != nil {
+			_ = f.Close()
+			return nil, err
+		}
+		return &gzipReadCloser{gz: gz, f: f}, nil
+	}
+	return f, nil
+}
+
+func appendUnique(dst []string, vals ...string) []string {
+	for _, v := range vals {
+		v = strings.TrimSpace(v)
+		if v != "" && !slices.Contains(dst, v) {
+			dst = append(dst, v)
+		}
+	}
+	return dst
+}
+
 // ─── Genes ───────────────────────────────────────────────────────────────────
 
 // Gene is one gene in the window, with its isoforms collapsed.
@@ -61,6 +119,7 @@ type Gene struct {
 	Start, Stop int
 	Strand      string
 	Transcripts []string
+	Aliases     []string // alternate identifiers (e.g. GFF Name, gene_id, locus_tag)
 }
 
 func parseAttrs(s string) map[string]string {
@@ -74,12 +133,12 @@ func parseAttrs(s string) map[string]string {
 	return m
 }
 
-// loadGenes reads the GFF and returns the genes on chrom that overlap
-// [start, stop], sorted by position. Transcripts (mRNA/transcript rows) are
-// grouped by their Parent gene; if the GFF has no transcript rows, gene rows
-// are used. Malformed lines are skipped.
+// loadGenes reads a plain or gzipped GFF3 and returns the genes on chrom that
+// overlap [start, stop], sorted by position. Transcripts (mRNA/transcript rows)
+// are grouped by their Parent gene, and gene rows without transcript children
+// (e.g. single-exon or non-coding genes) are retained alongside them.
 func loadGenes(gff, chrom string, start, stop int) ([]Gene, error) {
-	f, err := os.Open(gff)
+	f, err := openMaybeGzip(gff)
 	if err != nil {
 		return nil, err
 	}
@@ -91,8 +150,8 @@ func loadGenes(gff, chrom string, start, stop int) ([]Gene, error) {
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 0, 1024*1024), 10*1024*1024)
 	for scanner.Scan() {
-		line := scanner.Text()
-		if strings.HasPrefix(line, "#") {
+		line := strings.TrimRight(scanner.Text(), "\r")
+		if strings.HasPrefix(line, "#") || strings.TrimSpace(line) == "" {
 			continue
 		}
 		fields := strings.Split(line, "\t")
@@ -124,11 +183,26 @@ func loadGenes(gff, chrom string, start, stop int) ([]Gene, error) {
 			g.Start = min(g.Start, s)
 			g.Stop = max(g.Stop, e)
 			if id != "" {
-				g.Transcripts = append(g.Transcripts, id)
+				g.Transcripts = appendUnique(g.Transcripts, id)
+			}
+			if name := attrs["Name"]; name != "" && name != parent && name != id {
+				g.Aliases = appendUnique(g.Aliases, name)
 			}
 		case "gene":
 			if id := attrs["ID"]; id != "" {
-				fromGene[id] = &Gene{ID: id, Start: s, Stop: e, Strand: fields[6]}
+				g, ok := fromGene[id]
+				if !ok {
+					g = &Gene{ID: id, Start: s, Stop: e, Strand: fields[6]}
+					fromGene[id] = g
+				} else {
+					g.Start = min(g.Start, s)
+					g.Stop = max(g.Stop, e)
+				}
+				for _, key := range []string{"Name", "gene_id", "locus_tag"} {
+					if v := attrs[key]; v != "" && v != id {
+						g.Aliases = appendUnique(g.Aliases, v)
+					}
+				}
 			}
 		}
 	}
@@ -136,12 +210,22 @@ func loadGenes(gff, chrom string, start, stop int) ([]Gene, error) {
 		return nil, err
 	}
 
-	src := fromTx
-	if len(src) == 0 {
-		src = fromGene
+	merged := make(map[string]*Gene, len(fromTx)+len(fromGene))
+	for id, g := range fromTx {
+		merged[id] = g
 	}
+	for id, gg := range fromGene {
+		if gt, ok := merged[id]; ok {
+			gt.Start = min(gt.Start, gg.Start)
+			gt.Stop = max(gt.Stop, gg.Stop)
+			gt.Aliases = appendUnique(gt.Aliases, gg.Aliases...)
+		} else {
+			merged[id] = gg
+		}
+	}
+
 	var genes []Gene
-	for _, g := range src {
+	for _, g := range merged {
 		if g.Start <= stop && g.Stop >= start {
 			genes = append(genes, *g)
 		}
@@ -157,41 +241,126 @@ func loadGenes(gff, chrom string, start, stop int) ([]Gene, error) {
 
 // ─── Descriptions and PRG hits ───────────────────────────────────────────────
 
+func isDescHeaderRow(id, desc string) bool {
+	switch strings.ToLower(strings.TrimSpace(id)) {
+	case "gene", "gene_id", "geneid", "id", "transcript_id", "transcriptid", "qseqid", "locus":
+	default:
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(desc)) {
+	case "description", "desc", "function", "annotation", "product", "functional_description":
+		return true
+	default:
+		return false
+	}
+}
+
 func geneDescMap(descFile string) (map[string]string, error) {
 	dic := make(map[string]string)
 	if descFile == "" {
 		return dic, nil
 	}
-	f, err := os.Open(descFile)
+	f, err := openMaybeGzip(descFile)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 0, 1024*1024), 10*1024*1024)
+	firstData := true
 	for scanner.Scan() {
-		id, desc, ok := strings.Cut(scanner.Text(), "\t")
-		if !ok {
+		line := strings.TrimRight(scanner.Text(), "\r")
+		if firstData {
+			line = strings.TrimPrefix(line, "\uFEFF")
+		}
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 			continue
 		}
-		desc, _, _ = strings.Cut(desc, "\t")
-		dic[id] = strings.TrimSpace(desc)
+		fields := strings.Split(line, "\t")
+		if len(fields) < 2 {
+			continue
+		}
+		id := strings.TrimSpace(fields[0])
+		if id == "" {
+			continue
+		}
+		var parts []string
+		for _, col := range fields[1:] {
+			if c := strings.TrimSpace(col); c != "" {
+				parts = append(parts, c)
+			}
+		}
+		desc := strings.Join(parts, "; ")
+		if firstData {
+			firstData = false
+			if isDescHeaderRow(id, strings.TrimSpace(fields[1])) {
+				continue
+			}
+		}
+		if desc == "" {
+			continue
+		}
+		if prev, ok := dic[id]; !ok || prev == "" {
+			dic[id] = desc
+		} else {
+			existing := strings.Split(prev, "; ")
+			if !slices.Contains(existing, desc) {
+				dic[id] = prev + "; " + desc
+			}
+		}
 	}
 	return dic, scanner.Err()
 }
 
 // PrgHit is the best PRGdb BLAST hit for one protein.
 type PrgHit struct {
-	PercIdent float64
-	Coverage  float64 // Length / Qlen, percent
-	Length    int
-	Qlen      int
-	Eval      float64
+	PercIdent       float64
+	Coverage        float64 // Length / Qlen, percent
+	SubjectCoverage float64 // Length / Slen, percent (0 when Slen absent)
+	Length          int
+	Qlen            int
+	Slen            int
+	Eval            float64
+	Bitscore        float64
 }
 
-// Pass reports whether the hit clears all three PRG thresholds.
+// Pass reports whether the hit clears the PRGdb quality thresholds (identity,
+// query coverage, E-value, plus alignment length and subject coverage when
+// present in the BLAST table so short motif/fragment cross-hits do not pass).
 func (h PrgHit) Pass() bool {
-	return h.PercIdent >= PrgMinIdentity && h.Coverage >= PrgMinCoverage && h.Eval <= PrgMaxEvalue
+	if h.PercIdent < PrgMinIdentity || h.Coverage < PrgMinCoverage || h.Eval > PrgMaxEvalue {
+		return false
+	}
+	if h.Length > 0 && h.Length < PrgMinAlignLen {
+		return false
+	}
+	if (h.Slen > 0 || h.SubjectCoverage > 0) && h.SubjectCoverage < PrgMinSubjectCoverage {
+		return false
+	}
+	return true
+}
+
+// betterPrgHit reports whether a is a better BLAST hit than b: a passing hit
+// always beats a non-passing fragment hit, then lowest E-value, breaking ties
+// (such as Eval == 0) on highest Bitscore, Coverage, SubjectCoverage, and %Identity.
+func betterPrgHit(a, b PrgHit) bool {
+	if a.Pass() != b.Pass() {
+		return a.Pass()
+	}
+	if a.Eval != b.Eval {
+		return a.Eval < b.Eval
+	}
+	if a.Bitscore != b.Bitscore {
+		return a.Bitscore > b.Bitscore
+	}
+	if a.Coverage != b.Coverage {
+		return a.Coverage > b.Coverage
+	}
+	if a.SubjectCoverage != b.SubjectCoverage {
+		return a.SubjectCoverage > b.SubjectCoverage
+	}
+	return a.PercIdent > b.PercIdent
 }
 
 func genePrgMap(prgFile string) (map[string]PrgHit, error) {
@@ -199,7 +368,7 @@ func genePrgMap(prgFile string) (map[string]PrgHit, error) {
 	if prgFile == "" {
 		return dic, nil
 	}
-	f, err := os.Open(prgFile)
+	f, err := openMaybeGzip(prgFile)
 	if err != nil {
 		return nil, err
 	}
@@ -214,9 +383,12 @@ func genePrgMap(prgFile string) (map[string]PrgHit, error) {
 	if err != nil {
 		return nil, fmt.Errorf("reading header: %w", err)
 	}
-	idx := make(map[string]int)
+	if len(header) > 0 {
+		header[0] = strings.TrimPrefix(header[0], "\uFEFF")
+	}
+	idx := make(map[string]int, len(header))
 	for i, h := range header {
-		idx[h] = i
+		idx[strings.TrimSpace(h)] = i
 	}
 	cols := []string{"QseqID", "PercIdent", "Length", "Qlen", "Eval"}
 	for _, c := range cols {
@@ -228,6 +400,8 @@ func genePrgMap(prgFile string) (map[string]PrgHit, error) {
 	for _, c := range cols {
 		maxIdx = max(maxIdx, idx[c])
 	}
+	bitIdx, hasBit := idx["Bitscore"]
+	slenIdx, hasSlen := idx["Slen"]
 
 	for {
 		row, err := r.Read()
@@ -240,19 +414,33 @@ func genePrgMap(prgFile string) (map[string]PrgHit, error) {
 		if len(row) <= maxIdx {
 			continue
 		}
-		pi, _ := strconv.ParseFloat(row[idx["PercIdent"]], 64)
-		ev, err := strconv.ParseFloat(row[idx["Eval"]], 64)
+		id := strings.TrimSpace(row[idx["QseqID"]])
+		if id == "" {
+			continue
+		}
+		pi, _ := strconv.ParseFloat(strings.TrimSpace(row[idx["PercIdent"]]), 64)
+		ev, err := strconv.ParseFloat(strings.TrimSpace(row[idx["Eval"]]), 64)
 		if err != nil {
 			continue
 		}
-		length, _ := strconv.Atoi(row[idx["Length"]])
-		qlen, _ := strconv.Atoi(row[idx["Qlen"]])
-		hit := PrgHit{PercIdent: pi, Length: length, Qlen: qlen, Eval: ev}
+		length, _ := strconv.Atoi(strings.TrimSpace(row[idx["Length"]]))
+		qlen, _ := strconv.Atoi(strings.TrimSpace(row[idx["Qlen"]]))
+		var slen int
+		if hasSlen && slenIdx < len(row) {
+			slen, _ = strconv.Atoi(strings.TrimSpace(row[slenIdx]))
+		}
+		var bit float64
+		if hasBit && bitIdx < len(row) {
+			bit, _ = strconv.ParseFloat(strings.TrimSpace(row[bitIdx]), 64)
+		}
+		hit := PrgHit{PercIdent: pi, Length: length, Qlen: qlen, Slen: slen, Eval: ev, Bitscore: bit}
 		if qlen > 0 {
 			hit.Coverage = 100 * float64(length) / float64(qlen)
 		}
-		id := row[idx["QseqID"]]
-		if old, ok := dic[id]; !ok || hit.Eval < old.Eval {
+		if slen > 0 {
+			hit.SubjectCoverage = 100 * float64(length) / float64(slen)
+		}
+		if old, ok := dic[id]; !ok || betterPrgHit(hit, old) {
 			dic[id] = hit
 		}
 	}
@@ -263,20 +451,34 @@ func genePrgMap(prgFile string) (map[string]PrgHit, error) {
 
 // Variant is one row of the superVCF table.
 type Variant struct {
-	POS       int
-	Effect    string
-	Impact    string
-	Genotypes map[string]string // "<sample>.GT" -> genotype
+	POS          int
+	REF          string
+	ALT          string
+	AnnAllele    string // SNPEFF_ALLELE (when present)
+	Effect       string
+	Impact       string
+	GeneName     string // SNPEFF_GENE_NAME (when present)
+	TranscriptID string // SNPEFF_TRANSCRIPT_ID (when present)
+	AAChange     string // SNPEFF_AMINO_ACID_CHANGE (when present)
+	ResGTs       []string
+	SusGTs       []string
+}
+
+func cleanAnnField(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" || s == "." || strings.EqualFold(s, "NA") {
+		return ""
+	}
+	return s
 }
 
 // readVariants reads the variants on chrom within [start, stop] from a superVCF
-// table, sorted by position. Only CHROM, POS and the *.GT columns are required;
-// SNPEFF_EFFECT and SNPEFF_IMPACT are used when present (matched
-// case-insensitively, since genome-whisperer writes "SNPEff_IMPACT").
-func readVariants(path, chrom string, start, stop int) ([]Variant, []string, error) {
-	f, err := os.Open(path)
+// table, sorted by position. Sample lists are validated against the header up
+// front so only the requested R and S genotypes are retained in memory.
+func readVariants(path, chrom string, start, stop int, resLines, susLines []string) ([]Variant, []string, []string, error) {
+	f, err := openMaybeGzip(path)
 	if err != nil {
-		return nil, nil, fmt.Errorf("opening variant table: %w", err)
+		return nil, nil, nil, fmt.Errorf("opening variant table: %w", err)
 	}
 	defer f.Close()
 
@@ -288,13 +490,19 @@ func readVariants(path, chrom string, start, stop int) ([]Variant, []string, err
 
 	header, err := r.Read()
 	if err != nil {
-		return nil, nil, fmt.Errorf("reading header: %w", err)
+		return nil, nil, nil, fmt.Errorf("reading header: %w", err)
 	}
 	header = slices.Clone(header)
+	if len(header) > 0 {
+		header[0] = strings.TrimPrefix(header[0], "\uFEFF")
+	}
+	for i, h := range header {
+		header[i] = strings.TrimSpace(h)
+	}
 
 	col := func(name string) int {
 		for i, h := range header {
-			if strings.EqualFold(strings.TrimSpace(h), name) {
+			if strings.EqualFold(h, name) {
 				return i
 			}
 		}
@@ -302,20 +510,37 @@ func readVariants(path, chrom string, start, stop int) ([]Variant, []string, err
 	}
 	chromIdx, posIdx := col("CHROM"), col("POS")
 	if chromIdx < 0 || posIdx < 0 {
-		return nil, nil, fmt.Errorf("variant table missing required columns (CHROM, POS)")
+		return nil, nil, nil, fmt.Errorf("variant table missing required columns (CHROM, POS)")
 	}
+	refIdx, altIdx := col("REF"), col("ALT")
+	annAlleleIdx := col("SNPEFF_ALLELE")
 	effIdx, impIdx := col("SNPEFF_EFFECT"), col("SNPEFF_IMPACT")
+	geneIdx, txIdx := col("SNPEFF_GENE_NAME"), col("SNPEFF_TRANSCRIPT_ID")
+	aaIdx := col("SNPEFF_AMINO_ACID_CHANGE")
 
 	var gtCols []string
-	var gtIdx []int
+	gtColIdx := make(map[string]int)
 	for i, h := range header {
 		if strings.HasSuffix(h, ".GT") {
 			gtCols = append(gtCols, h)
-			gtIdx = append(gtIdx, i)
+			gtColIdx[h] = i
 		}
 	}
 	if len(gtCols) == 0 {
-		return nil, nil, fmt.Errorf("variant table has no <sample>.GT columns")
+		return nil, nil, nil, fmt.Errorf("variant table has no <sample>.GT columns")
+	}
+
+	resCols, susCols, err := validateSampleGroups(resLines, susLines, gtCols)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	resIdx := make([]int, len(resCols))
+	for i, c := range resCols {
+		resIdx[i] = gtColIdx[c]
+	}
+	susIdx := make([]int, len(susCols))
+	for i, c := range susCols {
+		susIdx[i] = gtColIdx[c]
 	}
 
 	field := func(row []string, i int) string {
@@ -332,36 +557,47 @@ func readVariants(path, chrom string, start, stop int) ([]Variant, []string, err
 			break
 		}
 		if err != nil {
-			return nil, nil, fmt.Errorf("reading row: %w", err)
+			return nil, nil, nil, fmt.Errorf("reading row: %w", err)
 		}
 		if field(row, chromIdx) != chrom {
 			continue
 		}
-		pos, err := strconv.Atoi(field(row, posIdx))
+		pos, err := strconv.Atoi(strings.TrimSpace(field(row, posIdx)))
 		if err != nil || pos < start || pos > stop {
 			continue
 		}
-		v := Variant{
-			POS:       pos,
-			Effect:    field(row, effIdx),
-			Impact:    field(row, impIdx),
-			Genotypes: make(map[string]string, len(gtCols)),
+		resGTs := make([]string, len(resIdx))
+		for k, idx := range resIdx {
+			resGTs[k] = field(row, idx)
 		}
-		for k, c := range gtCols {
-			v.Genotypes[c] = field(row, gtIdx[k])
+		susGTs := make([]string, len(susIdx))
+		for k, idx := range susIdx {
+			susGTs[k] = field(row, idx)
 		}
-		out = append(out, v)
+		out = append(out, Variant{
+			POS:          pos,
+			REF:          strings.TrimSpace(field(row, refIdx)),
+			ALT:          strings.TrimSpace(field(row, altIdx)),
+			AnnAllele:    cleanAnnField(field(row, annAlleleIdx)),
+			Effect:       cleanAnnField(field(row, effIdx)),
+			Impact:       cleanAnnField(field(row, impIdx)),
+			GeneName:     cleanAnnField(field(row, geneIdx)),
+			TranscriptID: cleanAnnField(field(row, txIdx)),
+			AAChange:     cleanAnnField(field(row, aaIdx)),
+			ResGTs:       resGTs,
+			SusGTs:       susGTs,
+		})
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].POS < out[j].POS })
-	return out, gtCols, nil
+	return out, resCols, susCols, nil
 }
 
 // sampleGTCols maps line names (e.g. "R1", or "R1.GT") to their genotype
-// column headers ("R1.GT"). Names are trimmed and blanks skipped; a name with
-// no matching column in the variant table is an error, so a typo can't
-// silently yield zero concordant SNPs.
+// column headers ("R1.GT"). Names are trimmed and blanks skipped; missing or
+// duplicate lines are errors so typos or accidental double-weighting fail fast.
 func sampleGTCols(lines, gtCols []string) ([]string, error) {
-	var cols, missing []string
+	var cols, missing, dups []string
+	seen := make(map[string]bool)
 	for _, l := range lines {
 		l = strings.TrimSpace(l)
 		if l == "" {
@@ -372,16 +608,46 @@ func sampleGTCols(lines, gtCols []string) ([]string, error) {
 			missing = append(missing, l)
 			continue
 		}
+		if seen[col] {
+			dups = append(dups, strings.TrimSuffix(col, ".GT"))
+			continue
+		}
+		seen[col] = true
 		cols = append(cols, col)
 	}
 	if len(missing) > 0 {
 		return nil, fmt.Errorf("no genotype column for %s (available: %s)",
 			strings.Join(missing, ", "), strings.Join(gtCols, ", "))
 	}
+	if len(dups) > 0 {
+		return nil, fmt.Errorf("duplicate line(s): %s", strings.Join(dups, ", "))
+	}
 	if len(cols) == 0 {
 		return nil, fmt.Errorf("no line names given")
 	}
 	return cols, nil
+}
+
+func validateSampleGroups(resLines, susLines, gtCols []string) ([]string, []string, error) {
+	resCols, err := sampleGTCols(resLines, gtCols)
+	if err != nil {
+		return nil, nil, fmt.Errorf("--res-lines: %w", err)
+	}
+	susCols, err := sampleGTCols(susLines, gtCols)
+	if err != nil {
+		return nil, nil, fmt.Errorf("--sus-lines: %w", err)
+	}
+	var overlap []string
+	for _, c := range susCols {
+		if slices.Contains(resCols, c) {
+			overlap = append(overlap, strings.TrimSuffix(c, ".GT"))
+		}
+	}
+	if len(overlap) > 0 {
+		return nil, nil, fmt.Errorf("line(s) cannot appear in both --res-lines and --sus-lines: %s",
+			strings.Join(overlap, ", "))
+	}
+	return resCols, susCols, nil
 }
 
 // ─── Genotype concordance ────────────────────────────────────────────────────
@@ -492,35 +758,83 @@ func testSNP(resGTs, susGTs []string) SNPTest {
 
 var (
 	highEffects = []string{
+		// Legacy GATK-mode EFF terms
 		"STOP_GAINED", "STOP_LOST", "START_LOST", "FRAME_SHIFT",
 		"SPLICE_SITE_ACCEPTOR", "SPLICE_SITE_DONOR", "EXON_DELETED", "RARE_AMINO_ACID",
+		// Standard VCF INFO/ANN Sequence Ontology terms (uppercased)
+		"FRAMESHIFT_VARIANT", "SPLICE_ACCEPTOR_VARIANT", "SPLICE_DONOR_VARIANT",
+		"EXON_LOSS_VARIANT", "RARE_AMINO_ACID_VARIANT", "TRANSCRIPT_ABLATION",
+		"GENE_FUSION", "BIDIRECTIONAL_GENE_FUSION", "CHROMOSOME_NUMBER_VARIATION",
+		"FEATURE_ABLATION",
 	}
 	moderateEffects = []string{
+		// Legacy GATK-mode EFF terms
 		"NON_SYNONYMOUS_CODING", "NON_SYNONYMOUS_START", "CODON_CHANGE",
 		"CODON_INSERTION", "CODON_DELETION",
 		"CODON_CHANGE_PLUS_CODON_INSERTION", "CODON_CHANGE_PLUS_CODON_DELETION",
 		"UTR_5_DELETED", "UTR_3_DELETED", "SPLICE_SITE_BRANCH_U12",
+		// Standard VCF INFO/ANN Sequence Ontology terms (uppercased)
+		"MISSENSE_VARIANT", "INFRAME_INSERTION", "INFRAME_DELETION",
+		"DISRUPTIVE_INFRAME_INSERTION", "DISRUPTIVE_INFRAME_DELETION",
+		"CONSERVATIVE_INFRAME_INSERTION", "CONSERVATIVE_INFRAME_DELETION",
+		"5_PRIME_UTR_TRUNCATION", "3_PRIME_UTR_TRUNCATION", "PROTEIN_ALTERING_VARIANT",
 	}
 	regulatoryEffects = []string{
+		// Legacy GATK-mode EFF terms
 		"UTR_5_PRIME", "UTR_3_PRIME", "SPLICE_SITE_REGION", "START_GAINED", "NON_SYNONYMOUS_STOP",
+		// Standard VCF INFO/ANN Sequence Ontology terms (uppercased)
+		"5_PRIME_UTR_VARIANT", "3_PRIME_UTR_VARIANT", "SPLICE_REGION_VARIANT",
+		"5_PRIME_UTR_PREMATURE_START_CODON_GAIN_VARIANT", "INITIATOR_CODON_VARIANT",
+		"SPLICE_DONOR_5TH_BASE_VARIANT", "SPLICE_DONOR_REGION_VARIANT",
+		"SPLICE_POLYPYRIMIDINE_TRACT_VARIANT",
 	}
-	silentEffects = []string{"SYNONYMOUS_CODING", "SYNONYMOUS_STOP", "SYNONYMOUS_START"}
+	silentEffects = []string{
+		// Legacy GATK-mode EFF terms
+		"SYNONYMOUS_CODING", "SYNONYMOUS_STOP", "SYNONYMOUS_START",
+		// Standard VCF INFO/ANN Sequence Ontology terms (uppercased)
+		"SYNONYMOUS_VARIANT", "STOP_RETAINED_VARIANT", "START_RETAINED_VARIANT",
+	}
+	upstreamEffects = []string{"UPSTREAM", "UPSTREAM_GENE_VARIANT"}
 )
+
+func splitEffectTerms(effect string) []string {
+	raw := strings.FieldsFunc(strings.ToUpper(strings.TrimSpace(effect)), func(r rune) bool {
+		return r == '&' || r == '+'
+	})
+	out := raw[:0]
+	for _, p := range raw {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
 
 // impactScore scores one concordant variant:
 //
 //	4 HIGH · 3 MODERATE · 2 UTR / splice region / other LOW · 1 upstream · 0 other
 //
-// Synonymous changes score 0 even though snpEff calls them LOW. A variant that
-// only reaches the gene through its promoter window scores at most 1. When the
-// table has no impact column, the class is derived from the effect name.
+// Purely synonymous changes score 0 even though snpEff calls them LOW (compound
+// annotations such as synonymous_variant&splice_region_variant retain their
+// non-silent component's score). A variant that only reaches the gene through
+// its promoter window scores at most 1. Both legacy EFF and standard ANN
+// Sequence Ontology effect names are supported.
 func impactScore(impact, effect string, upstream bool) int {
-	eff := strings.ToUpper(strings.TrimSpace(effect))
 	if upstream {
 		return 1
 	}
-	if slices.Contains(silentEffects, eff) {
-		return 0
+	parts := splitEffectTerms(effect)
+	if len(parts) > 0 {
+		allSilent := true
+		for _, p := range parts {
+			if !slices.Contains(silentEffects, p) {
+				allSilent = false
+				break
+			}
+		}
+		if allSilent {
+			return 0
+		}
 	}
 	switch strings.ToUpper(strings.TrimSpace(impact)) {
 	case "HIGH":
@@ -530,17 +844,20 @@ func impactScore(impact, effect string, upstream bool) int {
 	case "LOW":
 		return 2
 	}
-	switch {
-	case slices.Contains(highEffects, eff):
-		return 4
-	case slices.Contains(moderateEffects, eff):
-		return 3
-	case slices.Contains(regulatoryEffects, eff):
-		return 2
-	case eff == "UPSTREAM":
-		return 1
+	best := 0
+	for _, p := range parts {
+		switch {
+		case slices.Contains(highEffects, p):
+			best = max(best, 4)
+		case slices.Contains(moderateEffects, p):
+			best = max(best, 3)
+		case slices.Contains(regulatoryEffects, p):
+			best = max(best, 2)
+		case slices.Contains(upstreamEffects, p):
+			best = max(best, 1)
+		}
 	}
-	return 0
+	return best
 }
 
 // Tier is a candidate class, A (best) to D.
@@ -594,19 +911,42 @@ func functionScore(prg *PrgHit, strong, weak, tf []string) int {
 	return 0
 }
 
+// ConcordantVariant is one qualifying concordant variant attributed to a gene,
+// exported to the Concordant Variants sheet so users can verify R/S genotypes
+// and move directly to marker design.
+type ConcordantVariant struct {
+	POS          int
+	REF          string
+	ALT          string
+	Concordance  float64
+	Mode         string
+	ResAllele    string
+	Effect       string
+	Impact       string
+	AAChange     string
+	VariantScore int
+	ResGTs       []string
+	SusGTs       []string
+}
+
 // GeneSpaceRow is one gene in the output.
 type GeneSpaceRow struct {
 	Gene        string
+	Chrom       string
 	Start, Stop int
 	Strand      string
 
-	NumVariants     int     // gene body + promoter window
-	VariantsPerKb   float64 // gene body only
-	NumConcordant   int
-	BestConcordance float64 // over all testable variants
-	BestMode        string  // mode of the top concordant variant
-	TopEffect       string  // effect of the top concordant variant
-	VariantScore    int
+	NumVariants        int     // gene body + promoter window
+	VariantsPerKb      float64 // gene body only
+	NumConcordant      int
+	BestConcordance    float64 // concordance of the top concordant variant (or best testable when none qualify)
+	BestMode           string  // mode of the top concordant variant
+	TopPos             int     // genomic POS of the top concordant variant (0 when none)
+	TopAllele          string  // allele marking the resistant group at the top concordant variant
+	TopEffect          string  // effect of the top concordant variant
+	TopAAChange        string  // amino-acid change of the top concordant variant (when on this gene/allele)
+	VariantScore       int
+	ConcordantVariants []ConcordantVariant
 
 	PRG           *PrgHit // nil when no hit
 	Description   string
@@ -617,8 +957,111 @@ type GeneSpaceRow struct {
 	Tier Tier
 }
 
+func stripGFFPrefix(id string) string {
+	for _, p := range []string{"gene:", "transcript:", "mRNA:", "mrna:", "CDS:", "cds:"} {
+		if strings.HasPrefix(id, p) {
+			return id[len(p):]
+		}
+	}
+	return id
+}
+
+// matchesGene reports whether a variant's snpEff gene/transcript annotation
+// refers to g. When the variant table has no gene/transcript annotation for
+// this row, it returns true to fall back to coordinate-based attribution.
+func matchesGene(g Gene, geneName, txID string) bool {
+	if geneName == "" && txID == "" {
+		return true
+	}
+	match := func(target string) bool {
+		if target == "" {
+			return false
+		}
+		norm := stripGFFPrefix(target)
+		check := func(cand string) bool {
+			return cand == target || stripGFFPrefix(cand) == norm
+		}
+		if check(g.ID) {
+			return true
+		}
+		for _, tx := range g.Transcripts {
+			if check(tx) {
+				return true
+			}
+		}
+		for _, al := range g.Aliases {
+			if check(al) {
+				return true
+			}
+		}
+		return false
+	}
+	return match(geneName) || match(txID)
+}
+
+func resolveAlleleToken(tok, ref string, alts []string) string {
+	if idx, err := strconv.Atoi(tok); err == nil && idx >= 0 {
+		if idx == 0 && ref != "" {
+			return ref
+		}
+		if idx >= 1 && idx <= len(alts) {
+			return alts[idx-1]
+		}
+	}
+	return tok
+}
+
+// alleleSplitsRS checks on a multiallelic site whether the annotated allele
+// (SNPEFF_ALLELE) itself differentiates R and S (as either the resistant or
+// susceptible allele) at concordance >= minConc. Biallelic sites or rows
+// without SNPEFF_ALLELE always return true.
+func alleleSplitsRS(resGTs, susGTs []string, ref, alt, annAllele string, minConc float64) bool {
+	if annAllele == "" || !strings.Contains(alt, ",") {
+		return true
+	}
+	alts := strings.Split(alt, ",")
+	for i := range alts {
+		alts[i] = strings.TrimSpace(alts[i])
+	}
+	type call struct{ a, b string }
+	parse := func(gts []string) []call {
+		var out []call
+		for _, g := range gts {
+			if a, b, ok := normGT(g); ok {
+				out = append(out, call{
+					a: resolveAlleleToken(a, ref, alts),
+					b: resolveAlleleToken(b, ref, alts),
+				})
+			}
+		}
+		return out
+	}
+	rc, sc := parse(resGTs), parse(susGTs)
+	if len(rc) == 0 || len(sc) == 0 {
+		return false
+	}
+	frac := func(calls []call, pred func(call) bool) float64 {
+		n := 0
+		for _, c := range calls {
+			if pred(c) {
+				n++
+			}
+		}
+		return float64(n) / float64(len(calls))
+	}
+	carries := func(c call) bool { return c.a == annAllele || c.b == annAllele }
+	hom := func(c call) bool { return c.a == annAllele && c.b == annAllele }
+
+	rDom := (frac(rc, carries) + frac(sc, func(c call) bool { return !carries(c) })) / 2
+	rRec := (frac(rc, hom) + frac(sc, func(c call) bool { return !hom(c) })) / 2
+	sDom := (frac(sc, carries) + frac(rc, func(c call) bool { return !carries(c) })) / 2
+	sRec := (frac(sc, hom) + frac(rc, func(c call) bool { return !hom(c) })) / 2
+	best := max(max(rDom, rRec), max(sDom, sRec))
+	return best+1e-9 >= minConc
+}
+
 // scoreGene attributes variants to g and scores it. variants must be sorted.
-func scoreGene(g Gene, variants []Variant, resCols, susCols []string, minConc float64, promoter int,
+func scoreGene(g Gene, variants []Variant, minConc float64, promoter int,
 	desc string, prg *PrgHit, prof Profile) GeneSpaceRow {
 
 	lo, hi := g.Start, g.Stop
@@ -635,40 +1078,109 @@ func scoreGene(g Gene, variants []Variant, resCols, susCols []string, minConc fl
 		Description: desc, PRG: prg}
 
 	bodyVariants := 0
+	maxTestableConc := 0.0
 	bestConc := -1.0
-	resGTs := make([]string, len(resCols))
-	susGTs := make([]string, len(susCols))
 	for _, v := range variants[i:j] {
 		row.NumVariants++
 		upstream := v.POS < g.Start || v.POS > g.Stop
 		if !upstream {
 			bodyVariants++
 		}
-		for k, c := range resCols {
-			resGTs[k] = v.Genotypes[c]
-		}
-		for k, c := range susCols {
-			susGTs[k] = v.Genotypes[c]
-		}
-		t := testSNP(resGTs, susGTs)
+		t := testSNP(v.ResGTs, v.SusGTs)
 		if !t.Testable {
 			continue
 		}
-		row.BestConcordance = max(row.BestConcordance, t.Concordance)
+		maxTestableConc = max(maxTestableConc, t.Concordance)
 		if t.Concordance+1e-9 < minConc {
 			continue
 		}
 		row.NumConcordant++
-		s := impactScore(v.Impact, v.Effect, upstream)
-		if s > row.VariantScore || (s == row.VariantScore && t.Concordance > bestConc) || row.NumConcordant == 1 {
+
+		var s int
+		var effLabel, impactLabel, aaChange string
+		switch {
+		case upstream:
+			s = impactScore(v.Impact, v.Effect, true)
+			effLabel = "UPSTREAM (promoter window)"
+		case !matchesGene(g, v.GeneName, v.TranscriptID):
+			// Do not credit an overlapping gene's coding impact to g.
+			s = 0
+			target := v.GeneName
+			if target == "" {
+				target = v.TranscriptID
+			}
+			if v.Effect != "" {
+				effLabel = fmt.Sprintf("other_gene (%s: %s)", target, v.Effect)
+			} else {
+				effLabel = fmt.Sprintf("other_gene (%s)", target)
+			}
+		case !alleleSplitsRS(v.ResGTs, v.SusGTs, v.REF, v.ALT, v.AnnAllele, minConc):
+			// Multiallelic site where the annotated allele is not driving the R/S split.
+			s = 0
+			if v.Effect != "" {
+				effLabel = fmt.Sprintf("other_allele (%s: %s)", v.AnnAllele, v.Effect)
+			} else {
+				effLabel = fmt.Sprintf("other_allele (%s)", v.AnnAllele)
+			}
+		default:
+			s = impactScore(v.Impact, v.Effect, false)
+			effLabel = v.Effect
+			impactLabel = v.Impact
+			aaChange = v.AAChange
+		}
+
+		resAllele := t.Allele
+		if v.REF != "" || v.ALT != "" {
+			var alts []string
+			if v.ALT != "" {
+				alts = strings.Split(v.ALT, ",")
+				for k := range alts {
+					alts[k] = strings.TrimSpace(alts[k])
+				}
+			}
+			resAllele = resolveAlleleToken(t.Allele, v.REF, alts)
+		}
+
+		row.ConcordantVariants = append(row.ConcordantVariants, ConcordantVariant{
+			POS:          v.POS,
+			REF:          v.REF,
+			ALT:          v.ALT,
+			Concordance:  t.Concordance,
+			Mode:         t.Mode,
+			ResAllele:    resAllele,
+			Effect:       effLabel,
+			Impact:       impactLabel,
+			AAChange:     aaChange,
+			VariantScore: s,
+			ResGTs:       v.ResGTs,
+			SusGTs:       v.SusGTs,
+		})
+
+		if s > row.VariantScore || (s == row.VariantScore && t.Concordance > bestConc+1e-9) || row.NumConcordant == 1 {
 			row.VariantScore = s
 			bestConc = t.Concordance
 			row.BestMode = t.Mode
-			row.TopEffect = v.Effect
-			if upstream {
-				row.TopEffect = "UPSTREAM (promoter window)"
-			}
+			row.TopPos = v.POS
+			row.TopAllele = resAllele
+			row.TopEffect = effLabel
+			row.TopAAChange = aaChange
 		}
+	}
+	sort.SliceStable(row.ConcordantVariants, func(a, b int) bool {
+		va, vb := row.ConcordantVariants[a], row.ConcordantVariants[b]
+		switch {
+		case va.VariantScore != vb.VariantScore:
+			return va.VariantScore > vb.VariantScore
+		case va.Concordance != vb.Concordance:
+			return va.Concordance > vb.Concordance
+		default:
+			return va.POS < vb.POS
+		}
+	})
+	if row.NumConcordant > 0 {
+		row.BestConcordance = bestConc
+	} else {
+		row.BestConcordance = maxTestableConc
 	}
 	if kb := float64(g.Stop-g.Start+1) / 1000; kb > 0 {
 		row.VariantsPerKb = math.Round(float64(bodyVariants)/kb*100) / 100
@@ -765,8 +1277,9 @@ func GeneSpace(opts Options) ([]GeneSpaceRow, string, error) {
 	go func() { defer wg.Done(); prgs, pErr = genePrgMap(opts.PrgFile) }()
 
 	// Read past the window edges so promoter windows of edge genes are complete.
-	variants, gtCols, vErr := readVariants(opts.VariantTable, opts.Chrom,
-		max(0, opts.Start-opts.PromoterLength), opts.Stop+opts.PromoterLength)
+	variants, resCols, susCols, vErr := readVariants(opts.VariantTable, opts.Chrom,
+		max(0, opts.Start-opts.PromoterLength), opts.Stop+opts.PromoterLength,
+		opts.ResLines, opts.SusLines)
 	wg.Wait()
 
 	switch {
@@ -780,14 +1293,6 @@ func GeneSpace(opts Options) ([]GeneSpaceRow, string, error) {
 		return nil, "", fmt.Errorf("reading PRG file: %w", pErr)
 	}
 
-	resCols, err := sampleGTCols(opts.ResLines, gtCols)
-	if err != nil {
-		return nil, "", fmt.Errorf("--res-lines: %w", err)
-	}
-	susCols, err := sampleGTCols(opts.SusLines, gtCols)
-	if err != nil {
-		return nil, "", fmt.Errorf("--sus-lines: %w", err)
-	}
 	if len(genes) == 0 {
 		return nil, "", fmt.Errorf("no genes found on %s between %d and %d in %s", opts.Chrom, opts.Start, opts.Stop, opts.GFF)
 	}
@@ -796,7 +1301,10 @@ func GeneSpace(opts Options) ([]GeneSpaceRow, string, error) {
 	release := utils.AttachBar(bar)
 	rows := make([]GeneSpaceRow, 0, len(genes))
 	for _, g := range genes {
-		ids := append([]string{g.ID}, g.Transcripts...)
+		ids := make([]string, 0, 1+len(g.Transcripts)+len(g.Aliases))
+		ids = append(ids, g.ID)
+		ids = append(ids, g.Transcripts...)
+		ids = append(ids, g.Aliases...)
 		desc := ""
 		for _, id := range ids {
 			if d, ok := descs[id]; ok && d != "" {
@@ -806,12 +1314,14 @@ func GeneSpace(opts Options) ([]GeneSpaceRow, string, error) {
 		}
 		var prg *PrgHit
 		for _, id := range ids {
-			if h, ok := prgs[id]; ok && (prg == nil || h.Eval < prg.Eval) {
+			if h, ok := prgs[id]; ok && (prg == nil || betterPrgHit(h, *prg)) {
 				h := h
 				prg = &h
 			}
 		}
-		rows = append(rows, scoreGene(g, variants, resCols, susCols, opts.MinConcordance, opts.PromoterLength, desc, prg, prof))
+		row := scoreGene(g, variants, opts.MinConcordance, opts.PromoterLength, desc, prg, prof)
+		row.Chrom = opts.Chrom
+		rows = append(rows, row)
 		_ = bar.Add(1)
 	}
 	_ = bar.Finish()
@@ -827,50 +1337,134 @@ func GeneSpace(opts Options) ([]GeneSpaceRow, string, error) {
 	color.Cyan("✔ Scored %d genes, %d variants: A=%d B=%d C=%d D=%d",
 		len(rows), len(variants), counts["A"], counts["B"], counts["C"], counts["D"])
 
-	excelPath := filepath.Join(opts.OutDir, fmt.Sprintf("GeneSpace_%s_%d-%d.xlsx", opts.Chrom, opts.Start, opts.Stop))
-	if err := WriteGeneSpaceExcel(rows, prof, excelPath); err != nil {
+	stem := filepath.Join(opts.OutDir, fmt.Sprintf("GeneSpace_%s_%d-%d", opts.Chrom, opts.Start, opts.Stop))
+	excelPath := stem + ".xlsx"
+	if err := WriteGeneSpaceExcel(rows, prof, excelPath, resCols, susCols); err != nil {
 		return nil, "", fmt.Errorf("writing Excel file: %w", err)
+	}
+	tsvPath := stem + ".tsv"
+	if err := WriteGeneSpaceTSV(rows, tsvPath); err != nil {
+		return nil, "", fmt.Errorf("writing TSV file: %w", err)
 	}
 	return rows, excelPath, nil
 }
 
-// ─── Excel export ────────────────────────────────────────────────────────────
+// ─── Excel & TSV export ──────────────────────────────────────────────────────
 
 var excelHeaders = []string{
-	"Gene", "Start", "Stop", "Strand",
-	"# Variants", "Variants/kb", "# Concordant", "Best concordance", "Best mode", "Top concordant effect", "Variant score",
-	"PRG %Identity", "PRG coverage %", "PRG E-value",
+	"Gene", "Chrom", "Start", "Stop", "Strand",
+	"# Variants", "Variants/kb", "# Concordant", "Best concordance", "Best mode",
+	"Top variant POS", "Resistant allele", "Top concordant effect", "AA change", "Variant score",
+	"PRG %Identity", "PRG coverage %", "PRG subj coverage %", "PRG E-value",
 	"Gene description", "Matched terms", "TF", "Function score",
 	"Tier", "Tier label",
 }
 
 func (r GeneSpaceRow) cells() []any {
-	var pi, cov, ev any = "", "", ""
+	var pi, cov, scov, ev any = "", "", "", ""
 	if r.PRG != nil {
 		pi = r.PRG.PercIdent
 		cov = math.Round(r.PRG.Coverage*10) / 10
+		if r.PRG.Slen > 0 || r.PRG.SubjectCoverage > 0 {
+			scov = math.Round(r.PRG.SubjectCoverage*10) / 10
+		}
 		ev = r.PRG.Eval
 	}
 	tf := "N"
 	if r.IsTF {
 		tf = "Y"
 	}
-	mode, eff := r.BestMode, r.TopEffect
+	var topPos any = ""
+	mode, allele, eff, aa := r.BestMode, r.TopAllele, r.TopEffect, r.TopAAChange
 	if r.NumConcordant == 0 {
-		mode, eff = "-", ""
+		mode, allele, eff, aa = "-", "", "", ""
+	} else if r.TopPos > 0 {
+		topPos = r.TopPos
 	}
 	return []any{
-		r.Gene, r.Start, r.Stop, r.Strand,
-		r.NumVariants, r.VariantsPerKb, r.NumConcordant, math.Round(r.BestConcordance*1000) / 1000, mode, eff, r.VariantScore,
-		pi, cov, ev,
+		r.Gene, r.Chrom, r.Start, r.Stop, r.Strand,
+		r.NumVariants, r.VariantsPerKb, r.NumConcordant, math.Round(r.BestConcordance*1000) / 1000, mode,
+		topPos, allele, eff, aa, r.VariantScore,
+		pi, cov, scov, ev,
 		r.Description, strings.Join(r.MatchedTerms, "; "), tf, r.FunctionScore,
 		r.Tier.Code, r.Tier.Label,
 	}
 }
 
+func classifyGT(gt, ref string) string {
+	a, b, ok := normGT(gt)
+	if !ok {
+		return "MISS"
+	}
+	if a != b {
+		return "HET"
+	}
+	if a == "0" || (ref != "" && a == ref) {
+		return "REF"
+	}
+	return "ALT"
+}
+
+// WriteGeneSpaceTSV writes the sorted GeneSpace summary table to a TSV file
+// atomically (matching the columns of the GeneSpace Excel sheet).
+func WriteGeneSpaceTSV(rows []GeneSpaceRow, outPath string) error {
+	tmpPath := outPath + ".tmp"
+	f, err := os.Create(tmpPath)
+	if err != nil {
+		return fmt.Errorf("creating TSV file: %w", err)
+	}
+	w := bufio.NewWriterSize(f, 256*1024)
+	writeRow := func(vals []string) error {
+		for i, v := range vals {
+			if i > 0 {
+				if err := w.WriteByte('\t'); err != nil {
+					return err
+				}
+			}
+			v = strings.NewReplacer("\t", " ", "\r", " ", "\n", " ").Replace(v)
+			if _, err := w.WriteString(v); err != nil {
+				return err
+			}
+		}
+		return w.WriteByte('\n')
+	}
+	if err := writeRow(excelHeaders); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	buf := make([]string, len(excelHeaders))
+	for _, r := range rows {
+		for i, v := range r.cells() {
+			buf[i] = fmt.Sprint(v)
+		}
+		if err := writeRow(buf); err != nil {
+			_ = f.Close()
+			_ = os.Remove(tmpPath)
+			return err
+		}
+	}
+	if err := w.Flush(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, outPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("finalizing TSV file: %w", err)
+	}
+	color.Green("✔ TSV report written to %s", outPath)
+	return nil
+}
+
 // WriteGeneSpaceExcel writes the rows (already sorted) to a workbook with a
-// GeneSpace data sheet and a Legend sheet.
-func WriteGeneSpaceExcel(rows []GeneSpaceRow, prof Profile, outPath string) error {
+// GeneSpace summary sheet, a Concordant Variants sheet (with colour-coded
+// diploid R/S genotypes), and a Legend sheet.
+func WriteGeneSpaceExcel(rows []GeneSpaceRow, prof Profile, outPath string, resCols, susCols []string) error {
 	f := excelize.NewFile()
 	defer f.Close()
 
@@ -890,6 +1484,32 @@ func WriteGeneSpaceExcel(rows []GeneSpaceRow, prof Profile, outPath string) erro
 	if err != nil {
 		return err
 	}
+	resHeaderStyle, err := newStyle(&excelize.Style{
+		Font:      &excelize.Font{Bold: true, Color: "FFFFFF", Family: "Arial", Size: 10},
+		Fill:      excelize.Fill{Type: "pattern", Pattern: 1, Color: []string{"385723"}},
+		Alignment: &excelize.Alignment{Horizontal: "center", Vertical: "center", WrapText: true},
+		Border:    border,
+	})
+	if err != nil {
+		return err
+	}
+	susHeaderStyle, err := newStyle(&excelize.Style{
+		Font:      &excelize.Font{Bold: true, Color: "FFFFFF", Family: "Arial", Size: 10},
+		Fill:      excelize.Fill{Type: "pattern", Pattern: 1, Color: []string{"833C0C"}},
+		Alignment: &excelize.Alignment{Horizontal: "center", Vertical: "center", WrapText: true},
+		Border:    border,
+	})
+	if err != nil {
+		return err
+	}
+	plainStyle, err := newStyle(&excelize.Style{
+		Font:      &excelize.Font{Family: "Arial", Size: 10},
+		Alignment: &excelize.Alignment{Vertical: "center"},
+		Border:    border,
+	})
+	if err != nil {
+		return err
+	}
 	tierStyle := make(map[string]int)
 	for _, t := range []Tier{TierA, TierB, TierC, TierD} {
 		id, err := newStyle(&excelize.Style{
@@ -902,6 +1522,24 @@ func WriteGeneSpaceExcel(rows []GeneSpaceRow, prof Profile, outPath string) erro
 			return err
 		}
 		tierStyle[t.Code] = id
+	}
+	gtStyle := make(map[string]int, 4)
+	for code, hex := range map[string]string{
+		"REF":  "ADD8E6",
+		"HET":  "FFB84D",
+		"ALT":  "FFF066",
+		"MISS": "EDEDED",
+	} {
+		id, err := newStyle(&excelize.Style{
+			Font:      &excelize.Font{Family: "Arial", Size: 10},
+			Fill:      excelize.Fill{Type: "pattern", Pattern: 1, Color: []string{hex}},
+			Alignment: &excelize.Alignment{Horizontal: "center", Vertical: "center"},
+			Border:    border,
+		})
+		if err != nil {
+			return err
+		}
+		gtStyle[code] = id
 	}
 
 	// ── GeneSpace data sheet ──
@@ -938,6 +1576,98 @@ func WriteGeneSpaceExcel(rows []GeneSpaceRow, prof Profile, outPath string) erro
 	lastCell, _ := excelize.CoordinatesToCellName(len(excelHeaders), len(rows)+1)
 	_ = f.AutoFilter(data, "A1:"+lastCell, nil)
 
+	// ── Concordant Variants sheet (streamed) ──
+	const varSheet = "Concordant Variants"
+	if _, err := f.NewSheet(varSheet); err != nil {
+		return err
+	}
+	baseVarHeaders := []string{
+		"Gene", "Tier", "Chrom", "POS", "REF", "ALT",
+		"Concordance", "Mode", "Resistant allele", "Effect", "Impact", "AA change", "Variant score",
+	}
+	varHeaders := make([]string, 0, len(baseVarHeaders)+len(resCols)+len(susCols))
+	varHeaders = append(varHeaders, baseVarHeaders...)
+	varHeaders = append(varHeaders, resCols...)
+	varHeaders = append(varHeaders, susCols...)
+
+	sw, err := f.NewStreamWriter(varSheet)
+	if err != nil {
+		return err
+	}
+	// Set sensible widths before streaming rows.
+	for ci, h := range varHeaders {
+		w := float64(max(len(h)+3, 10))
+		switch h {
+		case "Gene", "AA change":
+			w = 20
+		case "Effect":
+			w = 30
+		case "Tier", "REF", "ALT", "Mode":
+			w = 9
+		}
+		_ = sw.SetColWidth(ci+1, ci+1, min(w, 40))
+	}
+	hdrCells := make([]any, len(varHeaders))
+	for i, h := range varHeaders {
+		st := headerStyle
+		switch {
+		case i >= len(baseVarHeaders) && i < len(baseVarHeaders)+len(resCols):
+			st = resHeaderStyle
+		case i >= len(baseVarHeaders)+len(resCols):
+			st = susHeaderStyle
+		}
+		hdrCells[i] = excelize.Cell{StyleID: st, Value: h}
+	}
+	if err := sw.SetRow("A1", hdrCells); err != nil {
+		return err
+	}
+	varRowNum := 1
+	for _, r := range rows {
+		for _, cv := range r.ConcordantVariants {
+			varRowNum++
+			cells := make([]any, 0, len(varHeaders))
+			cells = append(cells,
+				excelize.Cell{StyleID: tierStyle[r.Tier.Code], Value: r.Gene},
+				excelize.Cell{StyleID: tierStyle[r.Tier.Code], Value: r.Tier.Code},
+				excelize.Cell{StyleID: plainStyle, Value: r.Chrom},
+				excelize.Cell{StyleID: plainStyle, Value: cv.POS},
+				excelize.Cell{StyleID: plainStyle, Value: cv.REF},
+				excelize.Cell{StyleID: plainStyle, Value: cv.ALT},
+				excelize.Cell{StyleID: plainStyle, Value: math.Round(cv.Concordance*1000) / 1000},
+				excelize.Cell{StyleID: plainStyle, Value: cv.Mode},
+				excelize.Cell{StyleID: plainStyle, Value: cv.ResAllele},
+				excelize.Cell{StyleID: plainStyle, Value: cv.Effect},
+				excelize.Cell{StyleID: plainStyle, Value: cv.Impact},
+				excelize.Cell{StyleID: plainStyle, Value: cv.AAChange},
+				excelize.Cell{StyleID: plainStyle, Value: cv.VariantScore},
+			)
+			for i := range resCols {
+				gt := ""
+				if i < len(cv.ResGTs) {
+					gt = cv.ResGTs[i]
+				}
+				cells = append(cells, excelize.Cell{StyleID: gtStyle[classifyGT(gt, cv.REF)], Value: gt})
+			}
+			for i := range susCols {
+				gt := ""
+				if i < len(cv.SusGTs) {
+					gt = cv.SusGTs[i]
+				}
+				cells = append(cells, excelize.Cell{StyleID: gtStyle[classifyGT(gt, cv.REF)], Value: gt})
+			}
+			cellName, _ := excelize.CoordinatesToCellName(1, varRowNum)
+			if err := sw.SetRow(cellName, cells); err != nil {
+				return err
+			}
+		}
+	}
+	if err := sw.Flush(); err != nil {
+		return err
+	}
+	_ = f.SetPanes(varSheet, &excelize.Panes{Freeze: true, YSplit: 1, TopLeftCell: "A2", ActivePane: "bottomLeft"})
+	lastVarCell, _ := excelize.CoordinatesToCellName(len(varHeaders), varRowNum)
+	_ = f.AutoFilter(varSheet, "A1:"+lastVarCell, nil)
+
 	// ── Legend sheet ──
 	const legend = "Legend"
 	if _, err := f.NewSheet(legend); err != nil {
@@ -956,15 +1686,21 @@ func WriteGeneSpaceExcel(rows []GeneSpaceRow, prof Profile, outPath string) erro
 		{"Variant score", 2, "Concordant UTR, splice-region or other LOW-impact (non-synonymous) variant"},
 		{"Variant score", 1, "Concordant variant in the promoter window upstream of the gene"},
 		{"Variant score", 0, "No concordant variant, or only intronic/synonymous/downstream ones"},
-		{"Function score", 3, fmt.Sprintf("PRG pass (identity >= %g%%, coverage >= %g%%, E <= %g) and a strong term", PrgMinIdentity, PrgMinCoverage, PrgMaxEvalue)},
+		{"Function score", 3, fmt.Sprintf("PRG pass (identity >= %g%%, query cov >= %g%%, subj cov >= %g%%, len >= %d aa, E <= %g) and a strong term", PrgMinIdentity, PrgMinCoverage, PrgMinSubjectCoverage, PrgMinAlignLen, PrgMaxEvalue)},
 		{"Function score", 2, "PRG pass or a strong term"},
 		{"Function score", 1, "Weak term, weaker PRG hit, or transcription factor"},
 		{"Function score", 0, "Nothing"},
 		{},
-		{"Concordance", "", "Mean of the fraction of resistant and of susceptible lines that fit the pattern; missing calls ignored"},
+		{"Concordance", "", "Concordance of the top concordant variant (or highest testable variant when none qualify); mean of R and S match fractions, ignoring missing calls"},
 		{"Best mode", "DOM", "Resistant lines carry the allele, susceptible lines do not"},
 		{"Best mode", "REC", "Resistant lines are homozygous for the allele, susceptible lines are not"},
 		{"Best mode", "DOM/REC", "Both patterns fit equally (e.g. R all 1/1, S all 0/0)"},
+		{},
+		{"Variant sheet GT", "Colour", "Meaning"},
+		{"Homozygous REF", "Light blue", "Diploid call matches REF (or 0/0)"},
+		{"Heterozygous", "Orange", "Two distinct alleles called"},
+		{"Homozygous ALT", "Yellow", "Diploid call is homozygous non-REF"},
+		{"Missing", "Gray", "Uncalled or partial missing genotype (./.)"},
 		{},
 		{"Trait profile", prof.Name, prof.Description},
 	}
@@ -976,10 +1712,15 @@ func WriteGeneSpaceExcel(rows []GeneSpaceRow, prof Profile, outPath string) erro
 	}
 	_ = f.SetCellStyle(legend, "A1", "C1", headerStyle)
 	_ = f.SetCellStyle(legend, "A7", "C7", headerStyle)
+	_ = f.SetCellStyle(legend, "A23", "C23", headerStyle)
 	for i, t := range []Tier{TierA, TierB, TierC, TierD} {
 		c := fmt.Sprintf("A%d", i+2)
 		e := fmt.Sprintf("C%d", i+2)
 		_ = f.SetCellStyle(legend, c, e, tierStyle[t.Code])
+	}
+	for i, code := range []string{"REF", "HET", "ALT", "MISS"} {
+		cell := fmt.Sprintf("B%d", i+24)
+		_ = f.SetCellStyle(legend, cell, cell, gtStyle[code])
 	}
 	_ = f.SetColWidth(legend, "A", "B", 18)
 	_ = f.SetColWidth(legend, "C", "C", 100)
@@ -987,8 +1728,14 @@ func WriteGeneSpaceExcel(rows []GeneSpaceRow, prof Profile, outPath string) erro
 	idx, _ := f.GetSheetIndex(data)
 	f.SetActiveSheet(idx)
 
-	if err := f.SaveAs(outPath); err != nil {
+	tmpPath := outPath + ".tmp.xlsx"
+	if err := f.SaveAs(tmpPath); err != nil {
+		_ = os.Remove(tmpPath)
 		return fmt.Errorf("saving Excel file: %w", err)
+	}
+	if err := os.Rename(tmpPath, outPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("finalizing Excel file: %w", err)
 	}
 	color.Green("✔ Excel report written to %s", outPath)
 	return nil

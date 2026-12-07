@@ -1,66 +1,66 @@
 /*
-Copyright © 2026 NAME HERE <EMAIL ADDRESS>
+Copyright © 2026 Godwin Mafireyi (mafireyi@gmail.com)
 */
 package cmd
 
 import (
 	"fmt"
-	"log"
 	"os"
+	"strings"
 
 	"github.com/gmaffy/genome-whisperer/annotation"
+	"github.com/gmaffy/genome-whisperer/utils"
 	"github.com/spf13/cobra"
 )
 
-// RunSnpEffCmd represents the RunSnpEff command
+// RunSnpEffCmd annotates one or more VCFs with snpEff and streams them into
+// indexed BGZF VCFs and split annotation TSVs.
 var RunSnpEffCmd = &cobra.Command{
 	Use:   "RunSnpEff",
-	Short: "annotation of variants using snpEff",
-	Long:  `Annotation of variants using snpEff. Outputs a vcf file and tsv file with annotations.`,
+	Short: "Annotation of variants using snpEff",
+	Long:  `Annotation of variants using snpEff. Outputs an indexed BGZF VCF and a split annotation TSV.`,
 	Example: `  genome-whisperer RunSnpEff -V joint.vcf.gz --database squash_v1.1
 
   # Keep AD/DP/GQ columns for BSA-seq
   genome-whisperer RunSnpEff -V joint.vcf.gz --database squash_v1.1 --bsaseq`,
-	Run: func(cmd *cobra.Command, args []string) {
-		fmt.Println("RunSnpEff called")
-		vcfs, vErr := cmd.Flags().GetStringSlice("variant")
-		if vErr != nil {
-			fmt.Println("Error getting variant flag")
+	RunE: func(cmd *cobra.Command, args []string) error {
+		vcfs, err := cmd.Flags().GetStringSlice("variant")
+		if err != nil {
+			return err
 		}
-		db, dErr := cmd.Flags().GetString("database")
-		if dErr != nil {
-			fmt.Println("Error getting database flag")
+		db, err := cmd.Flags().GetString("database")
+		if err != nil {
+			return err
 		}
-		bsaseq, bErr := cmd.Flags().GetBool("bsaseq")
-		if bErr != nil {
-			fmt.Println("Error getting bsaseq flag")
-		}
-		fmt.Println(bsaseq)
-		fmt.Println(vcfs)
-		fmt.Println(db)
+		db = strings.TrimSpace(db)
 		if db == "" {
-			fmt.Println("Please provide database name with flag --database ")
-			return
+			return fmt.Errorf("a snpEff database is required: pass --database")
 		}
 		if len(vcfs) == 0 {
-			fmt.Println("Please provide at least one vcf file")
-			return
-		} else {
-			for i := range vcfs {
-				_, err := os.Stat(vcfs[i])
-				if err != nil {
-					fmt.Printf("Vcf file: %s is not a valid file path", vcfs[i])
-					log.Fatal(err)
-				}
+			return fmt.Errorf("provide at least one VCF file with --variant")
+		}
+		for _, v := range vcfs {
+			if _, sErr := os.Stat(v); sErr != nil {
+				return fmt.Errorf("variant file %s is not readable: %w", v, sErr)
 			}
 		}
 
-		err, snpEffTsvFiles, snpEffVcfFiles := annotation.RunSnpEff(vcfs, db, bsaseq)
+		snpOpts, err := snpEffOptions(cmd)
 		if err != nil {
-			fmt.Println(err)
-			return
+			return err
 		}
-		fmt.Printf("snpEff vcfs created: %s\n---------------------\nTsv files created: %s\n------------------\n", snpEffVcfFiles, snpEffTsvFiles)
+
+		if depErr := utils.CheckDeps([]string{"snpEff", "java", "bcftools", "tabix"}); depErr != nil {
+			return fmt.Errorf("dependency check failed: %w", depErr)
+		}
+
+		snpEffTsvFiles, snpEffVcfFiles, err := annotation.RunSnpEffWithOptions(vcfs, db, snpOpts)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("snpEff VCFs created: %v\n---------------------\nTSV files created: %v\n------------------\n",
+			snpEffVcfFiles, snpEffTsvFiles)
+		return nil
 	},
 }
 
