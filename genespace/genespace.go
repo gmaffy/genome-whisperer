@@ -57,6 +57,10 @@ type Options struct {
 	// Tester, when set, scores each variant in place of genotype concordance
 	// (see VariantTester). Nil keeps genotype concordance.
 	Tester VariantTester
+	// Reference, when set, supplies the genes, descriptions and PRG hits in
+	// place of GFF, DescFile and PrgFile, so many windows share one load
+	// (LoadReference).
+	Reference *Reference
 }
 
 // ─── File helper ─────────────────────────────────────────────────────────────
@@ -141,14 +145,37 @@ func parseAttrs(s string) map[string]string {
 // are grouped by their Parent gene, and gene rows without transcript children
 // (e.g. single-exon or non-coding genes) are retained alongside them.
 func loadGenes(gff, chrom string, start, stop int) ([]Gene, error) {
+	byChrom, err := parseGenes(gff, func(c string) bool { return c == chrom })
+	if err != nil {
+		return nil, err
+	}
+	return genesIn(byChrom[chrom], start, stop), nil
+}
+
+// genesIn returns the genes of a position-sorted list that overlap
+// [start, stop].
+func genesIn(genes []Gene, start, stop int) []Gene {
+	var out []Gene
+	for _, g := range genes {
+		if g.Start <= stop && g.Stop >= start {
+			out = append(out, g)
+		}
+	}
+	return out
+}
+
+// parseGenes reads the genes of a plain or gzipped GFF3 on the chromosomes
+// keep accepts, by chromosome, each list sorted by position (see loadGenes).
+func parseGenes(gff string, keep func(chrom string) bool) (map[string][]Gene, error) {
 	f, err := openMaybeGzip(gff)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
 
-	fromTx := make(map[string]*Gene)
-	fromGene := make(map[string]*Gene)
+	type key struct{ chrom, id string }
+	fromTx := make(map[key]*Gene)
+	fromGene := make(map[key]*Gene)
 
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 0, 1024*1024), 10*1024*1024)
@@ -158,7 +185,7 @@ func loadGenes(gff, chrom string, start, stop int) ([]Gene, error) {
 			continue
 		}
 		fields := strings.Split(line, "\t")
-		if len(fields) < 9 || fields[0] != chrom {
+		if len(fields) < 9 || !keep(fields[0]) {
 			continue
 		}
 		s, err1 := strconv.Atoi(fields[3])
@@ -178,10 +205,11 @@ func loadGenes(gff, chrom string, start, stop int) ([]Gene, error) {
 			if parent == "" {
 				continue
 			}
-			g, ok := fromTx[parent]
+			k := key{fields[0], parent}
+			g, ok := fromTx[k]
 			if !ok {
 				g = &Gene{ID: parent, Start: s, Stop: e, Strand: fields[6]}
-				fromTx[parent] = g
+				fromTx[k] = g
 			}
 			g.Start = min(g.Start, s)
 			g.Stop = max(g.Stop, e)
@@ -193,16 +221,17 @@ func loadGenes(gff, chrom string, start, stop int) ([]Gene, error) {
 			}
 		case "gene":
 			if id := attrs["ID"]; id != "" {
-				g, ok := fromGene[id]
+				k := key{fields[0], id}
+				g, ok := fromGene[k]
 				if !ok {
 					g = &Gene{ID: id, Start: s, Stop: e, Strand: fields[6]}
-					fromGene[id] = g
+					fromGene[k] = g
 				} else {
 					g.Start = min(g.Start, s)
 					g.Stop = max(g.Stop, e)
 				}
-				for _, key := range []string{"Name", "gene_id", "locus_tag"} {
-					if v := attrs[key]; v != "" && v != id {
+				for _, attr := range []string{"Name", "gene_id", "locus_tag"} {
+					if v := attrs[attr]; v != "" && v != id {
 						g.Aliases = appendUnique(g.Aliases, v)
 					}
 				}
@@ -213,33 +242,72 @@ func loadGenes(gff, chrom string, start, stop int) ([]Gene, error) {
 		return nil, err
 	}
 
-	merged := make(map[string]*Gene, len(fromTx)+len(fromGene))
-	for id, g := range fromTx {
-		merged[id] = g
+	merged := make(map[key]*Gene, len(fromTx)+len(fromGene))
+	for k, g := range fromTx {
+		merged[k] = g
 	}
-	for id, gg := range fromGene {
-		if gt, ok := merged[id]; ok {
+	for k, gg := range fromGene {
+		if gt, ok := merged[k]; ok {
 			gt.Start = min(gt.Start, gg.Start)
 			gt.Stop = max(gt.Stop, gg.Stop)
 			gt.Aliases = appendUnique(gt.Aliases, gg.Aliases...)
 		} else {
-			merged[id] = gg
+			merged[k] = gg
 		}
 	}
 
-	var genes []Gene
-	for _, g := range merged {
-		if g.Start <= stop && g.Stop >= start {
-			genes = append(genes, *g)
-		}
+	byChrom := make(map[string][]Gene)
+	for k, g := range merged {
+		byChrom[k.chrom] = append(byChrom[k.chrom], *g)
 	}
-	sort.Slice(genes, func(i, j int) bool {
-		if genes[i].Start != genes[j].Start {
-			return genes[i].Start < genes[j].Start
-		}
-		return genes[i].ID < genes[j].ID
-	})
-	return genes, nil
+	for _, genes := range byChrom {
+		sort.Slice(genes, func(i, j int) bool {
+			if genes[i].Start != genes[j].Start {
+				return genes[i].Start < genes[j].Start
+			}
+			return genes[i].ID < genes[j].ID
+		})
+	}
+	return byChrom, nil
+}
+
+// ─── Reference ───────────────────────────────────────────────────────────────
+
+// Reference is a genome's genes, gene descriptions and PRG hits, loaded once
+// for many GeneSpace windows (Options.Reference).
+type Reference struct {
+	genes  map[string][]Gene // by chromosome, position-sorted
+	descs  map[string]string
+	prgs   map[string]PrgHit
+	hasDsc bool
+	hasPrg bool
+}
+
+// LoadReference reads a GFF3 and the optional (empty path) gene description
+// and PRG tables.
+func LoadReference(gff, descFile, prgFile string) (*Reference, error) {
+	if gff == "" {
+		return nil, fmt.Errorf("a GFF file is required")
+	}
+	r := &Reference{hasDsc: descFile != "", hasPrg: prgFile != ""}
+	var (
+		wg               sync.WaitGroup
+		gErr, dErr, pErr error
+	)
+	wg.Add(3)
+	go func() { defer wg.Done(); r.genes, gErr = parseGenes(gff, func(string) bool { return true }) }()
+	go func() { defer wg.Done(); r.descs, dErr = geneDescMap(descFile) }()
+	go func() { defer wg.Done(); r.prgs, pErr = genePrgMap(prgFile) }()
+	wg.Wait()
+	switch {
+	case gErr != nil:
+		return nil, fmt.Errorf("reading GFF file: %w", gErr)
+	case dErr != nil:
+		return nil, fmt.Errorf("reading gene description file: %w", dErr)
+	case pErr != nil:
+		return nil, fmt.Errorf("reading PRG file: %w", pErr)
+	}
+	return r, nil
 }
 
 // ─── Descriptions and PRG hits ───────────────────────────────────────────────
@@ -1271,7 +1339,7 @@ func SortRows(rows []GeneSpaceRow) {
 
 func (o *Options) validate() error {
 	switch {
-	case o.GFF == "" || o.VariantTable == "" || o.Chrom == "":
+	case (o.GFF == "" && o.Reference == nil) || o.VariantTable == "" || o.Chrom == "":
 		return fmt.Errorf("--gff, --variant and --chrom are required")
 	case o.Start < 0 || o.Stop < o.Start:
 		return fmt.Errorf("invalid window %d-%d", o.Start, o.Stop)
@@ -1302,10 +1370,11 @@ func GeneSpace(opts Options) ([]GeneSpaceRow, string, error) {
 	if err := os.MkdirAll(opts.OutDir, 0755); err != nil {
 		return nil, "", fmt.Errorf("creating output directory %s: %w", opts.OutDir, err)
 	}
-	if opts.DescFile == "" {
+	ref := opts.Reference
+	if (ref == nil && opts.DescFile == "") || (ref != nil && !ref.hasDsc) {
 		color.Yellow("⚠ No --gene-description-tsv given: description terms will not be scored")
 	}
-	if opts.PrgFile == "" {
+	if (ref == nil && opts.PrgFile == "") || (ref != nil && !ref.hasPrg) {
 		color.Yellow("⚠ No --prg given: PRG hits will not be scored")
 	}
 
@@ -1319,10 +1388,14 @@ func GeneSpace(opts Options) ([]GeneSpaceRow, string, error) {
 		prgs             map[string]PrgHit
 		gErr, dErr, pErr error
 	)
-	wg.Add(3)
-	go func() { defer wg.Done(); genes, gErr = loadGenes(opts.GFF, opts.Chrom, opts.Start, opts.Stop) }()
-	go func() { defer wg.Done(); descs, dErr = geneDescMap(opts.DescFile) }()
-	go func() { defer wg.Done(); prgs, pErr = genePrgMap(opts.PrgFile) }()
+	if ref != nil {
+		genes, descs, prgs = genesIn(ref.genes[opts.Chrom], opts.Start, opts.Stop), ref.descs, ref.prgs
+	} else {
+		wg.Add(3)
+		go func() { defer wg.Done(); genes, gErr = loadGenes(opts.GFF, opts.Chrom, opts.Start, opts.Stop) }()
+		go func() { defer wg.Done(); descs, dErr = geneDescMap(opts.DescFile) }()
+		go func() { defer wg.Done(); prgs, pErr = genePrgMap(opts.PrgFile) }()
+	}
 
 	// Read past the window edges so promoter windows of edge genes are complete.
 	variants, resCols, susCols, vErr := readVariants(opts.VariantTable, opts.Chrom,
@@ -1342,7 +1415,7 @@ func GeneSpace(opts Options) ([]GeneSpaceRow, string, error) {
 	}
 
 	if len(genes) == 0 {
-		return nil, "", fmt.Errorf("no genes found on %s between %d and %d in %s", opts.Chrom, opts.Start, opts.Stop, opts.GFF)
+		return nil, "", fmt.Errorf("no genes found on %s between %d and %d", opts.Chrom, opts.Start, opts.Stop)
 	}
 
 	var test func(Variant) SNPTest

@@ -4,6 +4,7 @@ import (
 	"compress/gzip"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -877,5 +878,51 @@ func TestGeneSpaceOptionsTester(t *testing.T) {
 	}
 	if len(rows) != 1 || rows[0].NumConcordant != 1 || rows[0].TopAllele != "G" {
 		t.Fatalf("unexpected rows: %+v", rows)
+	}
+}
+
+// A preloaded Reference ranks the same genes as reading the files per window,
+// and only returns genes in the window.
+func TestGeneSpaceReference(t *testing.T) {
+	dir := t.TempDir()
+	gff := write(t, dir, "a.gff", strings.Join([]string{
+		"1\t.\tgene\t1000\t2000\t.\t+\t.\tID=g1",
+		"1\t.\tmRNA\t1000\t2000\t.\t+\t.\tID=g1.1;Parent=g1",
+		"1\t.\tmRNA\t8000\t9000\t.\t-\t.\tID=g2.1;Parent=g2",
+		"2\t.\tmRNA\t1000\t2000\t.\t+\t.\tID=g1.1;Parent=g1", // same ID, other chromosome
+	}, "\n")+"\n")
+	desc := write(t, dir, "d.tsv", "g1\tdisease resistance protein\n")
+	vt := write(t, dir, "v.tsv", strings.Join([]string{
+		"CHROM\tPOS\tREF\tALT\tHB.GT\tLB.GT\tSNPEFF_EFFECT\tSNPEFF_IMPACT",
+		"1\t1500\tA\tG\t1/1\t0/0\tmissense_variant\tMODERATE",
+		"2\t1500\tA\tG\t1/1\t0/0\tmissense_variant\tMODERATE",
+	}, "\n"))
+	ref, err := LoadReference(gff, desc, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, chrom := range []string{"1", "2"} {
+		opts := Options{
+			GFF: gff, DescFile: desc, VariantTable: vt, Chrom: chrom, Start: 0, Stop: 5000,
+			ResLines: []string{"HB"}, SusLines: []string{"LB"}, OutDir: filepath.Join(dir, "files"), MinConcordance: 0.9,
+		}
+		want, _, err := GeneSpace(opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		opts.GFF, opts.DescFile, opts.Reference, opts.OutDir = "", "", ref, filepath.Join(dir, "ref")
+		got, _, err := GeneSpace(opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(got, want) || len(got) != 1 || got[0].Gene != "g1" {
+			t.Errorf("chrom %s: Reference rows %+v, file rows %+v", chrom, got, want)
+		}
+	}
+	if _, err := LoadReference("", "", ""); err == nil {
+		t.Error("LoadReference without a GFF: expected an error")
+	}
+	if _, err := LoadReference(filepath.Join(dir, "missing.gff"), "", ""); err == nil {
+		t.Error("LoadReference with a missing GFF: expected an error")
 	}
 }
