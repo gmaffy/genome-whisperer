@@ -356,3 +356,6 @@ go test ./...
 | `utils/` | Config parsing, streaming VCF/TSV, dependency checks, Parabricks detection, logging |
 
 Architecture notes: [`docs/architecture.html`](docs/architecture.html).
+Choosing `--threads`, memory and temporary-file locations for a machine:
+[`docs/server-tuning.md`](docs/server-tuning.md). CPU vs GPU timings:
+[`docs/parabricks-gpu-vs-cpu-benchmark.md`](docs/parabricks-gpu-vs-cpu-benchmark.md).

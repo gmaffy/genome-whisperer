@@ -225,6 +225,25 @@ prepend-path PATH \$root/deps/pbmm2
 prepend-path PATH \$root/deps/snpEff/scripts
 prepend-path PATH \$root/\$version/bin
 setenv GENOME_WHISPERER_VERSION \$version
+
+# Scratch for temporary files, chosen on each machine: the path in
+# /etc/genome-whisperer/tmpdir if set, else /scratch/gw, else /var/tmp
+# (the first that exists and is writable). pushenv restores the user's own
+# TMPDIR when the module is unloaded. See docs/server-tuning.md.
+set tmpCandidates {}
+if {[file readable /etc/genome-whisperer/tmpdir]} {
+    set fh [open /etc/genome-whisperer/tmpdir]
+    lappend tmpCandidates [string trim [read \$fh]]
+    close \$fh
+}
+lappend tmpCandidates /scratch/gw /var/tmp
+foreach d \$tmpCandidates {
+    if {\$d ne "" && [file isdirectory \$d] && [file writable \$d]} {
+        pushenv GENOME_WHISPERER_TMPDIR \$d
+        pushenv TMPDIR \$d
+        break
+    }
+}
 EOF
     chmod 0644 "$MODDIR/.common"
     echo "    wrote $MODDIR/.common"
@@ -241,6 +260,14 @@ if (( SET_DEFAULT )); then
     echo "    default: genome-whisperer/$VER"
 else
     echo "    default unchanged: $(sed -n 's/^set ModulesVersion "\(.*\)"/\1/p' "$MODDIR/.version" 2>/dev/null || echo none) (--no-default)"
+fi
+
+# ------------------------------------------- 8b. scratch for temporary files
+# The modulefile uses /scratch/gw when it exists (see docs/server-tuning.md);
+# create it on machines that have a /scratch disk.
+if [[ -d /scratch && ! -d /scratch/gw ]]; then
+    install -d -m 1777 /scratch/gw
+    echo "    created /scratch/gw for temporary files"
 fi
 
 # ------------------------------------------- 9. module path for everyone
