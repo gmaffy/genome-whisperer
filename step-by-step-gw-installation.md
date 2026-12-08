@@ -46,7 +46,7 @@ nobody can overwrite a release or repoint `current` by accident.
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y \
+sudo apt-get install -y --no-install-recommends \
   samtools bcftools tabix \
   bwa bwa-mem2 bowtie2 minimap2 \
   ncbi-blast+ bedtools seqtk gffread megahit \

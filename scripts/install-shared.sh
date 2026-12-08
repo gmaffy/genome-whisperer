@@ -223,9 +223,9 @@ if [[ $SKIP_APT -eq 0 ]]; then
     log "Installing apt packages"
     apt-get update
     if [[ $MODULES -eq 1 ]]; then
-        DEBIAN_FRONTEND=noninteractive apt-get install -y "${APT_PACKAGES[@]}" "${APT_MODULE_MODE[@]}"
+        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${APT_PACKAGES[@]}" "${APT_MODULE_MODE[@]}"
     else
-        DEBIAN_FRONTEND=noninteractive apt-get install -y "${APT_PACKAGES[@]}" "${APT_LINK_MODE[@]}"
+        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${APT_PACKAGES[@]}" "${APT_LINK_MODE[@]}"
     fi
 
     # GATK's BQSR plot script (AnalyzeCovariates) also needs gsalib, which

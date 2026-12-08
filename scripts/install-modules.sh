@@ -75,7 +75,7 @@ else
     step "1. System packages"
     # bwa-mem2 is not taken from apt: the upstream release goes in deps/ (step 6b).
     apt-get update -q
-    DEBIAN_FRONTEND=noninteractive apt-get install -y -q \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
         environment-modules \
         samtools bcftools tabix \
         bwa bowtie2 minimap2 \

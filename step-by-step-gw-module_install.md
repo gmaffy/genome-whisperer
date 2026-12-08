@@ -77,7 +77,7 @@ Everything else belongs to root, so nobody can overwrite a release by accident.
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y \
+sudo apt-get install -y --no-install-recommends \
   environment-modules \
   samtools bcftools tabix \
   bwa bowtie2 minimap2 \
