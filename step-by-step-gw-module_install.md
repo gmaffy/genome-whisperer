@@ -36,6 +36,7 @@ checked out at `~/tools/genome-whisperer`. Change them to suit.
 | snpEff (shared by all versions) | `/opt/genome-whisperer/deps/snpEff` (launcher in `scripts/`) |
 | GATK | `/opt/genome-whisperer/deps/gatk-4.7.0.0` |
 | bwa-mem2 | `/opt/genome-whisperer/deps/bwa-mem2-2.2.1_x64-linux` |
+| pbmm2 | `/opt/genome-whisperer/deps/pbmm2/pbmm2` |
 | GLnexus (optional) | `/opt/genome-whisperer/deps/glnexus/glnexus_cli` |
 | Modulefiles | `/opt/genome-whisperer/modulefiles/genome-whisperer/` |
 | Module search path (system-wide) | `/etc/environment-modules/modulespath` |
@@ -48,6 +49,7 @@ Loading the module prepends these to `PATH`:
 /opt/genome-whisperer/deps/snpEff/scripts  snpEff, snpSift
 /opt/genome-whisperer/deps/gatk-4.7.0.0    gatk
 /opt/genome-whisperer/deps/bwa-mem2-2.2.1_x64-linux   bwa-mem2
+/opt/genome-whisperer/deps/pbmm2           pbmm2
 /opt/genome-whisperer/deps/glnexus         glnexus_cli
 ```
 
@@ -206,6 +208,18 @@ sudo chmod -R go-w,a+rX /opt/genome-whisperer/deps/bwa-mem2-2.2.1_x64-linux
 rm /tmp/bwa-mem2.tar.bz2
 ```
 
+## 6c. pbmm2
+
+PacBio's long-read aligner (`--aligner pbmm2`), released as a single binary:
+
+```bash
+sudo install -d -o root -g plennegy_research -m 0755 /opt/genome-whisperer/deps/pbmm2
+sudo curl -fL -o /opt/genome-whisperer/deps/pbmm2/pbmm2 \
+  https://github.com/PacificBiosciences/pbmm2/releases/download/v26.2.0/pbmm2
+sudo chown root:plennegy_research /opt/genome-whisperer/deps/pbmm2/pbmm2
+sudo chmod 0755 /opt/genome-whisperer/deps/pbmm2/pbmm2
+```
+
 ## 7. Optional: GLnexus
 
 Only needed for `--merger glnexus`.
@@ -233,7 +247,7 @@ sudo tee /opt/genome-whisperer/modulefiles/genome-whisperer/.common >/dev/null <
 set version [file tail [module-info name]]
 set root    /opt/genome-whisperer
 
-module-whatis "genome-whisperer $version (plant genomics pipeline) with snpEff, GATK 4.7.0.0, bwa-mem2 and GLnexus"
+module-whatis "genome-whisperer $version. Genomics toolkit created by Godwin Mafireyi"
 conflict genome-whisperer
 
 if {![file isdirectory $root/$version/bin]} {
@@ -243,6 +257,7 @@ if {![file isdirectory $root/$version/bin]} {
 prepend-path PATH $root/deps/glnexus
 prepend-path PATH $root/deps/gatk-4.7.0.0
 prepend-path PATH $root/deps/bwa-mem2-2.2.1_x64-linux
+prepend-path PATH $root/deps/pbmm2
 prepend-path PATH $root/deps/snpEff/scripts
 prepend-path PATH $root/$version/bin
 setenv GENOME_WHISPERER_VERSION $version
@@ -328,7 +343,7 @@ In a new login shell:
 ```bash
 module avail genome-whisperer          # genome-whisperer/v3.0.0(default)
 module load genome-whisperer
-for t in genome-whisperer snpEff gatk glnexus_cli samtools bcftools bwa bwa-mem2 java Rscript; do
+for t in genome-whisperer snpEff gatk glnexus_cli samtools bcftools bwa bwa-mem2 pbmm2 java Rscript; do
   printf '%-18s %s\n' "$t" "$(command -v $t || echo MISSING)"
 done
 genome-whisperer --version             # genome-whisperer 3.0.0
@@ -337,7 +352,7 @@ gatk --version                         # The Genome Analysis Toolkit (GATK) v4.7
 module unload genome-whisperer
 ```
 
-`genome-whisperer`, `snpEff`, `gatk`, `bwa-mem2` and `glnexus_cli` should resolve to
+`genome-whisperer`, `snpEff`, `gatk`, `bwa-mem2`, `pbmm2` and `glnexus_cli` should resolve to
 `/opt/genome-whisperer/...`, and disappear from the PATH after `module unload`.
 
 ## 13. Give users access
@@ -442,7 +457,7 @@ harmless and can stay.
 
 ## Not covered here
 
-- pbmm2 and pbmarkdup (PacBio long-read alignment on the CPU).
+- pbmarkdup (duplicate marking for PacBio long reads).
 - MaSuRCA and MAC2.0 (`GoPan`).
 - Reference genomes and snpEff/PRGdb databases.
 

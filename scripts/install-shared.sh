@@ -407,7 +407,7 @@ if [[ $MODULES -eq 1 ]]; then
 set version [file tail [module-info name]]
 set root    $PREFIX
 
-module-whatis "genome-whisperer \$version (plant genomics pipeline) with snpEff, GATK $GATK_VERSION${glnexus_line:+ and GLnexus}"
+module-whatis "genome-whisperer \$version. Genomics toolkit created by Godwin Mafireyi"
 conflict genome-whisperer
 
 if {![file isdirectory \$root/\$version/bin]} {

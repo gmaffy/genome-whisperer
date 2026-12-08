@@ -47,7 +47,7 @@ Updating or rolling back is one link change; earlier versions stay runnable by f
 
 Prefer `module load genome-whisperer`? [`step-by-step-gw-module_install.md`](step-by-step-gw-module_install.md)
 installs the same layout as Environment Modules instead: one module per version, nothing
-in `/usr/local/bin`, and snpEff, GATK, bwa-mem2 and GLnexus on the PATH only while the
+in `/usr/local/bin`, and snpEff, GATK, bwa-mem2, pbmm2 and GLnexus on the PATH only while the
 module is loaded. `sudo scripts/install-modules.sh` runs that guide's steps in one go.
 `scripts/install-shared.sh` does the whole install in one go:
 

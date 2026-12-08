@@ -16,7 +16,8 @@
 #
 # Settings (environment variables, defaults in brackets):
 #   GW_PREFIX [/opt/genome-whisperer]  GW_GROUP [plennegy_research]
-#   GATK_VERSION [4.7.0.0]  BWAMEM2_VERSION [2.2.1]  GLNEXUS_VERSION [1.4.1]
+#   GATK_VERSION [4.7.0.0]  BWAMEM2_VERSION [2.2.1]  PBMM2_VERSION [26.2.0]
+#   GLNEXUS_VERSION [1.4.1]
 #   GO [/usr/local/go/bin/go]
 set -euo pipefail
 
@@ -24,6 +25,7 @@ PREFIX=${GW_PREFIX:-/opt/genome-whisperer}
 GROUP=${GW_GROUP:-plennegy_research}
 GATK_VERSION=${GATK_VERSION:-4.7.0.0}
 BWAMEM2_VERSION=${BWAMEM2_VERSION:-2.2.1}
+PBMM2_VERSION=${PBMM2_VERSION:-26.2.0}
 GLNEXUS_VERSION=${GLNEXUS_VERSION:-1.4.1}
 GO=${GO:-/usr/local/go/bin/go}
 MODULESPATH_FILE=${GW_MODULESPATH_FILE:-/etc/environment-modules/modulespath}
@@ -36,6 +38,7 @@ DEPS=$PREFIX/deps
 MODDIR=$PREFIX/modulefiles/genome-whisperer
 GATK_DIR=$DEPS/gatk-$GATK_VERSION
 BWAMEM2_DIR=$DEPS/bwa-mem2-${BWAMEM2_VERSION}_x64-linux
+PBMM2_DIR=$DEPS/pbmm2
 
 SKIP_APT=0 GLNEXUS=0 UMASK=0 SET_DEFAULT=1 ALLOW_DIRTY=0
 for arg in "$@"; do
@@ -158,6 +161,21 @@ else
     echo "    installed $BWAMEM2_DIR"
 fi
 
+# ----------------------------------------------------------------- 6c. pbmm2
+step "6c. pbmm2 $PBMM2_VERSION"
+# PacBio's single-binary release, for long-read alignment (--aligner pbmm2).
+# Kept in an unversioned deps/pbmm2/: to upgrade, delete it and re-run with
+# PBMM2_VERSION set.
+if [[ -x $PBMM2_DIR/pbmm2 ]]; then
+    skip "$PBMM2_DIR ($("$PBMM2_DIR/pbmm2" --version 2>/dev/null | head -1))"
+else
+    curl -fsSL -o "$TMP/pbmm2" \
+        "https://github.com/PacificBiosciences/pbmm2/releases/download/v$PBMM2_VERSION/pbmm2"
+    install -d -o root -g "$GROUP" -m 0755 "$PBMM2_DIR"
+    install -o root -g "$GROUP" -m 0755 "$TMP/pbmm2" "$PBMM2_DIR/pbmm2"
+    echo "    installed $PBMM2_DIR/pbmm2"
+fi
+
 # -------------------------------------------------------------- 7. GLnexus
 if (( GLNEXUS )); then
     step "7. GLnexus $GLNEXUS_VERSION"
@@ -178,7 +196,7 @@ if [[ -f $MODDIR/.common ]]; then
     # Never overwritten: it may carry local edits. Just check it puts every
     # installed tool on the PATH.
     skip "$MODDIR/.common (left as it is)"
-    for d in "$GATK_DIR" "$BWAMEM2_DIR" "$DEPS/snpEff/scripts" $([[ -d $DEPS/glnexus ]] && echo "$DEPS/glnexus"); do
+    for d in "$GATK_DIR" "$BWAMEM2_DIR" "$PBMM2_DIR" "$DEPS/snpEff/scripts" $([[ -d $DEPS/glnexus ]] && echo "$DEPS/glnexus"); do
         rel='$root/'${d#"$PREFIX/"}
         grep -qF -e "$rel" -e "$d" "$MODDIR/.common" \
             || echo "    warning: .common has no 'prepend-path PATH $rel' line; add it by hand"
@@ -193,7 +211,7 @@ else
 set version [file tail [module-info name]]
 set root    $PREFIX
 
-module-whatis "genome-whisperer \$version (plant genomics pipeline) with snpEff, GATK $GATK_VERSION and bwa-mem2 $BWAMEM2_VERSION"
+module-whatis "genome-whisperer \$version. Genomics toolkit created by Godwin Mafireyi"
 conflict genome-whisperer
 
 if {![file isdirectory \$root/\$version/bin]} {
@@ -203,6 +221,7 @@ if {![file isdirectory \$root/\$version/bin]} {
 $glnexus_line
 prepend-path PATH \$root/deps/gatk-$GATK_VERSION
 prepend-path PATH \$root/deps/bwa-mem2-${BWAMEM2_VERSION}_x64-linux
+prepend-path PATH \$root/deps/pbmm2
 prepend-path PATH \$root/deps/snpEff/scripts
 prepend-path PATH \$root/\$version/bin
 setenv GENOME_WHISPERER_VERSION \$version
@@ -250,7 +269,7 @@ fi
 # the ones that point into $PREFIX, and the `current` link the module replaces.
 step "Leftovers from the $BIN_LINK_DIR setup"
 removed=0
-for l in "$BIN_LINK_DIR"/{genome-whisperer,snpEff,gatk,glnexus_cli,bwa-mem2}; do
+for l in "$BIN_LINK_DIR"/{genome-whisperer,snpEff,gatk,glnexus_cli,bwa-mem2,pbmm2}; do
     if [[ -L $l && $(readlink "$l") == "$PREFIX"/* ]]; then
         rm -f "$l"; echo "    removed $l"; removed=1
     fi
@@ -260,7 +279,7 @@ if [[ -L $PREFIX/current ]]; then rm -f "$PREFIX/current"; echo "    removed $PR
 
 # ----------------------------------------------------------------- 12. check
 step "12. Check"
-for d in "$GATK_DIR" "$BWAMEM2_DIR"; do
+for d in "$GATK_DIR" "$BWAMEM2_DIR" "$PBMM2_DIR"; do
     [[ -n $(find "$d" -maxdepth 1 \( ! -user root -o -perm -o+w \) -print -quit) ]] \
         && echo "    note: $d is writable by someone other than root (sudo chown -R root:$GROUP $d && sudo chmod -R go-w $d)"
 done
@@ -270,12 +289,13 @@ as_user bash -c "
     module use '$PREFIX/modulefiles'
     module load genome-whisperer/$VER || exit 1
     rc=0
-    for t in genome-whisperer snpEff gatk bwa-mem2 samtools bwa java; do
+    for t in genome-whisperer snpEff gatk bwa-mem2 pbmm2 samtools bwa java; do
         p=\$(command -v \$t) || { p=MISSING; rc=1; }
         printf '    %-17s %s\n' \$t \"\$p\"
     done
     printf '    %-17s %s\n' version \"\$(genome-whisperer --version 2>&1 | tail -1)\"
     printf '    %-17s %s\n' bwa-mem2 \"\$(bwa-mem2 version 2>&1 | tail -1)\"
+    printf '    %-17s %s\n' pbmm2 \"\$(pbmm2 --version 2>&1 | head -1)\"
     exit \$rc
 " || die "the module does not provide every tool (see above)"
 
