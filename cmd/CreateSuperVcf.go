@@ -19,10 +19,18 @@ type superVcfRunConfig struct {
 	opts       variants.Options
 	snpEffOpts annotation.SnpEffOptions
 	db         string
-	bsaseq     bool
 	desc       string
 	prg        string
 	deps       []string
+}
+
+// noteBsaseqIgnored tells the user --bsaseq has no effect on commands that
+// always write both super VCF tables, so old scripts keep working.
+func noteBsaseqIgnored(cmd *cobra.Command) {
+	if cmd.Flags().Changed("bsaseq") {
+		color.Yellow("Note: --bsaseq is no longer needed here: %s always writes both super VCFs "+
+			"(<stem>.snpEff_EFF_SUPER_VCF.tsv and <stem>.bsaseq.snpEff_EFF_SUPER_VCF.tsv).\n\n", cmd.Name())
+	}
 }
 
 // snpEffOptions reads the shared Stage 3 snpEff flags from cmd.
@@ -84,6 +92,10 @@ var CreateSuperVcfCmd = &cobra.Command{
         - Runs the full variant calling pipeline: gVCF creation, merging and hard filtering
         - Annotates the final VCF with snpEff (standard VCF ANN, parallelized across chromosomes when --threads > 1)
         - Adds gene descriptions (--gene-description-tsv) and PRG BLAST hits (--prg) when given
+        - Writes two super VCF tables beside the final VCF, every time:
+            <stem>.snpEff_EFF_SUPER_VCF.tsv          genotypes (<sample>.GT)
+            <stem>.bsaseq.snpEff_EFF_SUPER_VCF.tsv   genotypes plus <sample>.AD, .DP and .GQ
+          snpEff runs once; the BSA-seq table is read back from its annotated VCF
         - Takes input from the standard data directory (--data-dir), a config file
           (--config) or explicit bam paths (--bam)
 
@@ -93,15 +105,16 @@ if you need to tune individual SNP/INDEL annotation cutoffs.`,
 	Example: `  genome-whisperer CreateSuperVcf --data-dir /data --species squash --ref-version v1.1 \
       --genomes-dir /genomes --database squash_v1.1 --prg SQUASHV1.1_PRG_TOP_HITS.txt
 
-  # With gene descriptions and BSA-seq columns
+  # With gene descriptions, from a config file
   genome-whisperer CreateSuperVcf --config config.txt --species squash --ref-version v1.1 \
       --database squash_v1.1 --prg SQUASHV1.1_PRG_TOP_HITS.txt \
-      --gene-description-tsv desc.tsv --bsaseq`,
+      --gene-description-tsv desc.tsv`,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		rc, err := parseCreateSuperVcfFlags(cmd)
 		if err != nil {
 			return err
 		}
+		noteBsaseqIgnored(cmd)
 
 		// ---------------------------------- Check dependencies ---------------------------------- //
 		if depErr := utils.CheckDeps(rc.deps); depErr != nil {
@@ -208,7 +221,6 @@ func parseCreateSuperVcfFlags(cmd *cobra.Command) (superVcfRunConfig, error) {
 		opts:       opts,
 		snpEffOpts: snpOpts,
 		db:         db,
-		bsaseq:     snpOpts.BSAseq,
 		desc:       desc,
 		prg:        prg,
 		deps:       deps,

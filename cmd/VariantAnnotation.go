@@ -18,13 +18,18 @@ import (
 var VariantAnnotationCmd = &cobra.Command{
 	Use:   "VariantAnnotation",
 	Short: "Annotation of variants using snpEff",
-	Long:  `Annotation of variants using snpEff, with optional PRG BLAST hits and gene descriptions.`,
+	Long: `Annotation of variants using snpEff, with optional PRG BLAST hits and gene descriptions.
+
+Writes two super VCF tables for each input VCF, every time:
+    <stem>.snpEff_EFF_SUPER_VCF.tsv          genotypes (<sample>.GT)
+    <stem>.bsaseq.snpEff_EFF_SUPER_VCF.tsv   genotypes plus <sample>.AD, .DP and .GQ
+snpEff runs once; the BSA-seq table is read back from its annotated VCF.`,
 	Example: `  genome-whisperer VariantAnnotation -V joint.filtered.vcf.gz --database squash_v1.1 \
       --prg SQUASHV1.1_PRG_TOP_HITS.txt
 
-  # Several VCFs, with gene descriptions and BSA-seq columns
+  # Several VCFs, with gene descriptions
   genome-whisperer VariantAnnotation -V chr1.vcf.gz -V chr2.vcf.gz --database squash_v1.1 \
-      --prg SQUASHV1.1_PRG_TOP_HITS.txt --gene-description-tsv desc.tsv --bsaseq`,
+      --prg SQUASHV1.1_PRG_TOP_HITS.txt --gene-description-tsv desc.tsv`,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		vcfs, err := cmd.Flags().GetStringSlice("variant")
 		if err != nil {
@@ -59,6 +64,7 @@ var VariantAnnotationCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
+		noteBsaseqIgnored(cmd)
 
 		if depErr := utils.CheckDeps([]string{"snpEff", "java", "bcftools", "tabix"}); depErr != nil {
 			return fmt.Errorf("dependency check failed: %w", depErr)

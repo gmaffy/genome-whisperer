@@ -63,13 +63,13 @@ func TestCreateSuperVcfFailsFastBeforeSnpEff(t *testing.T) {
 
 	// Use a missing VCF and bogus DB: if CreateSuperVcf validates sidecars before
 	// invoking RunSnpEff, we must get the sidecar open error, not a snpEff error.
-	if err, _ := CreateSuperVcf([]string{"/no/such/file.vcf.gz"}, "fake_db", false, "", missingPrg); err == nil {
+	if err, _ := CreateSuperVcf([]string{"/no/such/file.vcf.gz"}, "fake_db", "", missingPrg); err == nil {
 		t.Fatal("expected error for missing PRG file")
 	} else if !strings.Contains(err.Error(), "PRG blast file") {
 		t.Errorf("expected PRG error before snpEff runs, got: %v", err)
 	}
 
-	if err, _ := CreateSuperVcf([]string{"/no/such/file.vcf.gz"}, "fake_db", false, missingDesc, ""); err == nil {
+	if err, _ := CreateSuperVcf([]string{"/no/such/file.vcf.gz"}, "fake_db", missingDesc, ""); err == nil {
 		t.Fatal("expected error for missing description file")
 	} else if !strings.Contains(err.Error(), "description file") {
 		t.Errorf("expected description error before snpEff runs, got: %v", err)

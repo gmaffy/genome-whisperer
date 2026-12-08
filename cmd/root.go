@@ -118,7 +118,7 @@ func init() {
 	// ---------------------------------------- Annotation -------------------------------------- //
 	pf.String("gff", "", "Path to the GFF3 annotation")
 	pf.String("database", "", "snpEff database name")
-	pf.Bool("bsaseq", false, "Emit BSAseq columns")
+	pf.Bool("bsaseq", false, "RunSnpEff, AddPrg, AddGeneDescriptions: emit per-sample AD, DP, GQ columns (CreateSuperVcf and VariantAnnotation always write both tables)")
 	pf.Bool("no-snpeff-stats", false, "Skip snpEff HTML summary statistics (-noStats)")
 	pf.Bool("canonical", false, "Report canonical transcripts only in snpEff (-canon)")
 	pf.Int("up-down-stream-len", 0, "Upstream/downstream interval length in bp for snpEff (-ud; 0 uses snpEff default)")

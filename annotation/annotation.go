@@ -761,6 +761,14 @@ func ValidateSuperVcfInputs(db, desc, prgBlastFile string) error {
 
 // CreateSuperVcfWithInputs runs snpEff and enriches the resulting variant tables
 // using inputs already validated and parsed by PrepareSuperVcfInputs.
+//
+// Every input VCF gets two super VCF tables, both always written:
+//
+//	<stem>.snpEff_EFF_SUPER_VCF.tsv          genotypes (<sample>.GT) only
+//	<stem>.bsaseq.snpEff_EFF_SUPER_VCF.tsv   plus <sample>.AD, .DP and .GQ
+//
+// snpEff runs once per VCF; the BSA-seq table is read back from its annotated
+// VCF. opts.BSAseq is ignored. The returned paths are in that order per input.
 func CreateSuperVcfWithInputs(variants []string, opts SnpEffOptions, inputs *SuperVcfInputs) ([]string, error) {
 	if inputs == nil {
 		return nil, fmt.Errorf("annotation inputs must not be nil")
@@ -781,6 +789,7 @@ func CreateSuperVcfWithInputs(variants []string, opts SnpEffOptions, inputs *Sup
 
 	// =============================================== Run SnpEff =================================================== //
 	fmt.Println("Running SnpEff ...")
+	opts.BSAseq = false // the plain table comes from the snpEff pass; the BSA-seq one is derived below
 	runs, err := runSnpEffDetailed(variants, inputs.DB, inputs.SnpEffDir, inputs.ConfigPath, opts)
 	if err != nil {
 		fmt.Printf("SnpEff failed with error: %s\n...", err)
@@ -788,27 +797,37 @@ func CreateSuperVcfWithInputs(variants []string, opts SnpEffOptions, inputs *Sup
 	}
 
 	//============================================== Adding Desc and PRGs =========================================== //
+	type table struct {
+		path   string
+		reused bool // the split table was reused, so an up-to-date super VCF can be too
+	}
 	var prgTsvFiles []string
 	for _, run := range runs {
-		outputFileName := superVcfOutputName(run.SplitTsv)
-		marker := outputFileName + ".done"
-		fp := superVcfFingerprint(run.SplitTsv, inputs.DescPath, inputs.PrgPath)
-		if run.Reused && markerMatches(marker, fp, outputFileName) {
-			fmt.Printf("Super VCF is up to date, reusing: %s\n", outputFileName)
-			prgTsvFiles = append(prgTsvFiles, outputFileName)
-			continue
-		}
-		_ = os.Remove(marker)
-
-		outputFileName, err := annotateSuperVcfFile(run.SplitTsv, inputs.GeneDesc, inputs.PrgMap)
+		bsaTsv, bsaReused, err := writeBsaseqTable(run)
 		if err != nil {
 			return nil, err
 		}
-		if err := writeMarkerAtomic(marker, fp); err != nil {
-			fmt.Printf("Warning: could not record Super VCF reuse marker %s: %v\n", marker, err)
+		for _, tbl := range []table{{run.SplitTsv, run.Reused}, {bsaTsv, run.Reused && bsaReused}} {
+			outputFileName := superVcfOutputName(tbl.path)
+			marker := outputFileName + ".done"
+			fp := superVcfFingerprint(tbl.path, inputs.DescPath, inputs.PrgPath)
+			if tbl.reused && markerMatches(marker, fp, outputFileName) {
+				fmt.Printf("Super VCF is up to date, reusing: %s\n", outputFileName)
+				prgTsvFiles = append(prgTsvFiles, outputFileName)
+				continue
+			}
+			_ = os.Remove(marker)
+
+			outputFileName, err := annotateSuperVcfFile(tbl.path, inputs.GeneDesc, inputs.PrgMap)
+			if err != nil {
+				return nil, err
+			}
+			if err := writeMarkerAtomic(marker, fp); err != nil {
+				fmt.Printf("Warning: could not record Super VCF reuse marker %s: %v\n", marker, err)
+			}
+			prgTsvFiles = append(prgTsvFiles, outputFileName)
+			fmt.Printf("\nCreated: %s\n", outputFileName)
 		}
-		prgTsvFiles = append(prgTsvFiles, outputFileName)
-		fmt.Printf("\nCreated: %s\n", outputFileName)
 	}
 
 	return prgTsvFiles, nil
@@ -818,12 +837,13 @@ func CreateSuperVcfWithInputs(variants []string, opts SnpEffOptions, inputs *Sup
 // prgBlastFile is non-empty) and gene descriptions (when desc is non-empty).
 // When either optional file is omitted, its columns are still written (so the
 // table layout never changes) using default placeholder values.
-func CreateSuperVcf(variants []string, db string, bsaseq bool, desc string, prgBlastFile string) (error, []string) {
+// Both the plain and the BSA-seq table are written (see CreateSuperVcfWithInputs).
+func CreateSuperVcf(variants []string, db string, desc string, prgBlastFile string) (error, []string) {
 	inputs, err := PrepareSuperVcfInputs(db, desc, prgBlastFile)
 	if err != nil {
 		return err, nil
 	}
-	out, err := CreateSuperVcfWithInputs(variants, SnpEffOptions{BSAseq: bsaseq}, inputs)
+	out, err := CreateSuperVcfWithInputs(variants, SnpEffOptions{}, inputs)
 	if err != nil {
 		return err, []string{}
 	}
@@ -834,6 +854,54 @@ func CreateSuperVcf(variants []string, db string, bsaseq bool, desc string, prgB
 // <stem>.snpEff_EFF_SUPER_VCF.tsv (warehouse.SuffixSuperTsv).
 func superVcfOutputName(snpEffTsvFile string) string {
 	return strings.TrimSuffix(strings.TrimSuffix(snpEffTsvFile, ".tsv"), ".txt") + "_SUPER_VCF.tsv"
+}
+
+// bsaseqInfix marks the BSA-seq variant of an annotation table: the same rows
+// as the plain table plus per-sample AD, DP and GQ columns. It goes before the
+// snpEff suffix so both variants keep the warehouse suffixes and live side by
+// side: <stem>.snpEff_EFF_SUPER_VCF.tsv and <stem>.bsaseq.snpEff_EFF_SUPER_VCF.tsv.
+const bsaseqInfix = ".bsaseq"
+
+// bsaseqTablePath maps <stem>.snpEff_EFF.tsv to <stem>.bsaseq.snpEff_EFF.tsv.
+func bsaseqTablePath(splitTsv string) string {
+	return strings.TrimSuffix(splitTsv, ".snpEff_EFF.tsv") + bsaseqInfix + ".snpEff_EFF.tsv"
+}
+
+// bsaseqTableFingerprint identifies the inputs of one BSA-seq split table: the
+// annotated VCF it is read from.
+func bsaseqTableFingerprint(snpEffVcfGz string) string {
+	h := sha256.New()
+	fmt.Fprintf(h, "schema\t%s\nbsaseq\n", annotationTableSchema)
+	fingerprintFile(h, "snpeffvcf", snpEffVcfGz)
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// writeBsaseqTable writes the BSA-seq split table for one snpEff run by
+// re-reading its annotated VCF, so snpEff itself runs once for both tables.
+// It reports whether an up-to-date table was reused.
+func writeBsaseqTable(run snpEffRun) (string, bool, error) {
+	out := bsaseqTablePath(run.SplitTsv)
+	marker := out + ".done"
+	fp := bsaseqTableFingerprint(run.VcfGz)
+	if markerMatches(marker, fp, out) {
+		fmt.Printf("BSA-seq table is up to date, reusing: %s\n", out)
+		return out, true, nil
+	}
+	_ = os.Remove(marker)
+
+	fmt.Printf("Writing BSA-seq table (with AD, DP, GQ): %s\n", out)
+	if err := utils.VariantsToTableFile(run.VcfGz, out, utils.VariantsToTableOptions{
+		BSAseq:          true,
+		ShowBar:         true,
+		AnnExpand:       appendSplitAnnotation,
+		AnnExpandHeader: snpEffAnnHeaders,
+	}); err != nil {
+		return "", false, fmt.Errorf("writing BSA-seq table %s: %w", out, err)
+	}
+	if err := writeMarkerAtomic(marker, fp); err != nil {
+		fmt.Printf("Warning: could not record BSA-seq table reuse marker %s: %v\n", marker, err)
+	}
+	return out, false, nil
 }
 
 func annotateSuperVcfFile(snpEffTsvFile string, geneDesc map[string]string, prgMap map[string]prgEntry) (string, error) {
