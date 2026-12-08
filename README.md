@@ -1,4 +1,4 @@
-# genome-whisperer (v3.0.0)
+# genome-whisperer (v3.0.1)
 
 A command-line toolkit for plant genomics, written in Go. It takes sequencing reads
 to annotated variants, QTLs, ranked candidate genes and KASP/flanking markers, with
@@ -47,7 +47,8 @@ Updating or rolling back is one link change; earlier versions stay runnable by f
 
 Prefer `module load genome-whisperer`? [`step-by-step-gw-module_install.md`](step-by-step-gw-module_install.md)
 installs the same layout as Environment Modules instead: one module per version, nothing
-in `/usr/local/bin`, and snpEff, GATK and GLnexus on the PATH only while the module is loaded.
+in `/usr/local/bin`, and snpEff, GATK, bwa-mem2 and GLnexus on the PATH only while the
+module is loaded. `sudo scripts/install-modules.sh` runs that guide's steps in one go.
 `scripts/install-shared.sh` does the whole install in one go:
 
 ```bash

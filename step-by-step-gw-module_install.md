@@ -15,13 +15,14 @@ This is an alternative to [`step-by-step-gw-installation.md`](step-by-step-gw-in
 which links commands into `/usr/local/bin` instead. Use one or the other; if you are
 moving from that setup, see [Migrating from the /usr/local/bin setup](#migrating-from-the-usrlocalbin-setup).
 
-**Shortcut:** `sudo scripts/install-shared.sh --modules --group-umask` runs every step
-below in one go: it installs the apt packages, builds and installs this version, writes the
-modulefiles, registers them in `/etc/environment-modules/modulespath`, and removes any
-`/usr/local/bin` links that the link-mode install left behind. After that,
-`scripts/install-shared.sh --list` shows the versions with the module default marked, and
-`sudo scripts/install-shared.sh --activate <version>` changes the default.
-The steps below are the same install done by hand.
+**Shortcut:** `sudo scripts/install-modules.sh` runs every step below in order. It
+skips each step whose result is already there, so you can re-run it safely. After a
+`git pull`, `sudo scripts/install-modules.sh --skip-apt` installs the new version and
+makes it the default; add `--no-default` to install it without making it the default.
+Also: `--glnexus` installs GLnexus (step 7), `--umask` does step 11, and `--help` lists
+everything. It never overwrites an existing `.common` modulefile, so local edits are
+kept. It also removes the `/usr/local/bin` links and the `current` link left by the
+other setup. The steps below are the same install done by hand.
 
 All commands assume the group `plennegy_research`, GATK 4.7.0.0, and the repository
 checked out at `~/tools/genome-whisperer`. Change them to suit.
@@ -34,6 +35,7 @@ checked out at `~/tools/genome-whisperer`. Change them to suit.
 | One directory per build | `/opt/genome-whisperer/<version>/bin/genome-whisperer` |
 | snpEff (shared by all versions) | `/opt/genome-whisperer/deps/snpEff` (launcher in `scripts/`) |
 | GATK | `/opt/genome-whisperer/deps/gatk-4.7.0.0` |
+| bwa-mem2 | `/opt/genome-whisperer/deps/bwa-mem2-2.2.1_x64-linux` |
 | GLnexus (optional) | `/opt/genome-whisperer/deps/glnexus/glnexus_cli` |
 | Modulefiles | `/opt/genome-whisperer/modulefiles/genome-whisperer/` |
 | Module search path (system-wide) | `/etc/environment-modules/modulespath` |
@@ -45,6 +47,7 @@ Loading the module prepends these to `PATH`:
 /opt/genome-whisperer/<version>/bin        genome-whisperer
 /opt/genome-whisperer/deps/snpEff/scripts  snpEff, snpSift
 /opt/genome-whisperer/deps/gatk-4.7.0.0    gatk
+/opt/genome-whisperer/deps/bwa-mem2-2.2.1_x64-linux   bwa-mem2
 /opt/genome-whisperer/deps/glnexus         glnexus_cli
 ```
 
@@ -77,23 +80,23 @@ sudo apt-get update
 sudo apt-get install -y \
   environment-modules \
   samtools bcftools tabix \
-  bwa bwa-mem2 bowtie2 minimap2 \
+  bwa bowtie2 minimap2 \
   ncbi-blast+ bedtools seqtk gffread megahit \
   default-jre-headless \
   r-base-core r-cran-ggplot2 r-cran-gplots \
-  python3 curl unzip git
+  python3 curl unzip bzip2 git
 ```
 
 | Packages | Used by |
 |---|---|
 | `environment-modules` | The `module` command (installs `/etc/profile.d/modules.sh`) |
 | `samtools`, `bcftools`, `tabix` | Alignment, variant calling, marker design |
-| `bwa`, `bwa-mem2`, `bowtie2`, `minimap2` | Read alignment. `bwa` also builds the classic BWA index Parabricks needs |
+| `bwa`, `bowtie2`, `minimap2` | Read alignment. `bwa` also builds the classic BWA index Parabricks needs. bwa-mem2 comes from its upstream release instead (step 6b) |
 | `ncbi-blast+` | `GetProtPrgTopHits` (PRGdb hits) |
 | `bedtools`, `seqtk`, `gffread`, `megahit` | `GoPan` |
 | `default-jre-headless` | Java for snpEff and GATK (Java 25 on Ubuntu 26.04) |
 | `r-base-core`, `r-cran-ggplot2`, `r-cran-gplots` | BQSR quality plots (GATK `AnalyzeCovariates`) |
-| `python3`, `curl`, `unzip`, `git` | GATK launcher, downloads, building |
+| `python3`, `curl`, `unzip`, `bzip2`, `git` | GATK launcher, downloads, building |
 
 These stay in `/usr/bin` and are on everyone's PATH without a module.
 
@@ -186,6 +189,23 @@ rm /tmp/gatk.zip
 
 No wrapper is needed: `gatk` runs on the default Java (see step 1).
 
+## 6b. bwa-mem2
+
+The upstream release, rather than Ubuntu's package. It is a small `bwa-mem2` launcher
+that runs the build matching the CPU (`bwa-mem2.avx512bw`, `.avx2`, and so on), which it
+finds in its own directory, so the module puts that directory on the PATH.
+
+```bash
+cd /tmp
+curl -fL -o bwa-mem2.tar.bz2 \
+  https://github.com/bwa-mem2/bwa-mem2/releases/download/v2.2.1/bwa-mem2-2.2.1_x64-linux.tar.bz2
+tar -xjf bwa-mem2.tar.bz2               # creates /tmp/bwa-mem2-2.2.1_x64-linux
+sudo mv /tmp/bwa-mem2-2.2.1_x64-linux /opt/genome-whisperer/deps/
+sudo chown -R root:plennegy_research /opt/genome-whisperer/deps/bwa-mem2-2.2.1_x64-linux
+sudo chmod -R go-w,a+rX /opt/genome-whisperer/deps/bwa-mem2-2.2.1_x64-linux
+rm /tmp/bwa-mem2.tar.bz2
+```
+
 ## 7. Optional: GLnexus
 
 Only needed for `--merger glnexus`.
@@ -213,7 +233,7 @@ sudo tee /opt/genome-whisperer/modulefiles/genome-whisperer/.common >/dev/null <
 set version [file tail [module-info name]]
 set root    /opt/genome-whisperer
 
-module-whatis "genome-whisperer $version (plant genomics pipeline) with snpEff, GATK 4.7.0.0 and GLnexus"
+module-whatis "genome-whisperer $version (plant genomics pipeline) with snpEff, GATK 4.7.0.0, bwa-mem2 and GLnexus"
 conflict genome-whisperer
 
 if {![file isdirectory $root/$version/bin]} {
@@ -222,6 +242,7 @@ if {![file isdirectory $root/$version/bin]} {
 
 prepend-path PATH $root/deps/glnexus
 prepend-path PATH $root/deps/gatk-4.7.0.0
+prepend-path PATH $root/deps/bwa-mem2-2.2.1_x64-linux
 prepend-path PATH $root/deps/snpEff/scripts
 prepend-path PATH $root/$version/bin
 setenv GENOME_WHISPERER_VERSION $version
@@ -316,7 +337,7 @@ gatk --version                         # The Genome Analysis Toolkit (GATK) v4.7
 module unload genome-whisperer
 ```
 
-`genome-whisperer`, `snpEff`, `gatk` and `glnexus_cli` should resolve to
+`genome-whisperer`, `snpEff`, `gatk`, `bwa-mem2` and `glnexus_cli` should resolve to
 `/opt/genome-whisperer/...`, and disappear from the PATH after `module unload`.
 
 ## 13. Give users access
