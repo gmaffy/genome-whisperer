@@ -270,7 +270,7 @@ func ensureBwaIndex(ref string, verbose bool) bool {
 		return false
 	}
 	color.Cyan("fq2bam needs a classic BWA index (bwa-mem2's is a different format); building it once ...\n")
-	return utils.PrepareFasta(ref, "bwa-mem", verbose) == nil && HasBwaIndex(ref)
+	return utils.PrepareFastaFor(ref, []string{"bwa-mem"}, 1, verbose) == nil && HasBwaIndex(ref)
 }
 
 // fq2bamStage stands in for the BWA_MEM and MARK_DUPLICATES stages of

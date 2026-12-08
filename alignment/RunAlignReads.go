@@ -571,7 +571,7 @@ func RunAlignReadsConfig(configPath string, threadsPerSample int, bqsr bool, boo
 
 	fmt.Println("Checking reference file index ...")
 
-	pErr := utils.PrepareFasta(ref, aligner, verbose)
+	pErr := utils.PrepareFastaFor(ref, utils.IndexesForAligner(aligner), threadsPerSample, verbose)
 
 	if pErr != nil {
 		log.Fatalf("Error preparing reference file: %v", pErr)

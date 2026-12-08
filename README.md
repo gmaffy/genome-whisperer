@@ -85,7 +85,7 @@ Without the R packages, CPU BQSR still recalibrates; only the QC plot PDF is ski
 
 | Stage | Command | Purpose |
 |---|---|---|
-| **Setup** | `PrepareFastaFile` | Index a reference: `.fai`, GATK `.dict`, and the aligner index |
+| **Setup** | `PrepareFastaFile` | Index a reference: `.fai`, GATK `.dict`, BLAST db, and an index for every installed aligner; corrupt or stale indexes are rebuilt |
 | | `CreateSnpEffDB` | Build a snpEff database from FASTA, GFF3, proteins and CDS |
 | | `GetProtPrgTopHits` | BLAST proteins against PRGdb; keep the best hit per protein |
 | **Alignment** | `AlignReads` | Align short or long reads, mark duplicates, optional BQSR |
@@ -170,7 +170,7 @@ Most pipeline commands take their inputs in one of three ways:
 ### Prepare a reference and annotation databases
 
 ```bash
-genome-whisperer PrepareFastaFile --reference genome.fa --aligner bwa-mem2     # add --aligner bwa-mem for GPU alignment
+genome-whisperer PrepareFastaFile --reference genome.fa -t 16   # every installed aligner; --aligner X for one only
 genome-whisperer CreateSnpEffDB --reference genome.fa --gff genes.gff3 --protein proteins.fa \
   --cds cds.fa --species squash --annotation-version v1.1
 genome-whisperer GetProtPrgTopHits --protein proteins.fa --prg-db prgdb.fa \
@@ -299,7 +299,7 @@ genome-whisperer CreateGvcfs --data-dir /data --species squash --ref-version v1.
 - The user running genome-whisperer must be able to use Docker (be in the `docker`
   group, which is equivalent to root access).
 - `fq2bam` needs a **classic BWA index** (`genome.fa.bwt` etc.), not a bwa-mem2 index.
-  Build it once per reference with `PrepareFastaFile --aligner bwa-mem`; if it is
+  Build it once per reference with `PrepareFastaFile` (it indexes for every installed aligner, bwa included); if it is
   missing and `bwa` is installed, `AlignReads` builds it beside the reference. Point
   `--reference` at the real FASTA file, not a symlink: Parabricks looks for the index
   beside the file the link resolves to.

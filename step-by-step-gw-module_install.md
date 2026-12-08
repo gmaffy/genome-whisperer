@@ -278,12 +278,16 @@ format). Build one for each reference, on the real FASTA file rather than a syml
 
 ```bash
 module load genome-whisperer
-genome-whisperer PrepareFastaFile --reference /data/genomes/<species>/<version>/assembly/<genome>.fa --aligner bwa-mem
+genome-whisperer PrepareFastaFile --reference /data/genomes/<species>/<version>/assembly/<genome>.fa -t 16
 ```
 
-This runs `bwa index` (about 15 minutes and 1.4 GB for a tomato-sized genome) and
-also makes the `.fai` and `.dict` files if they are missing. If it is interrupted,
-delete the partial `<genome>.fa.bwt` before running it again.
+Without `--aligner` it builds an index for every aligner that is installed (bwa,
+bwa-mem2, bowtie2, pbmm2) plus the `.fai`, `.dict` and BLAST database, and prints a
+summary. The classic BWA index takes about 15 minutes and 1.4 GB for a tomato-sized
+genome; add `--aligner bwa-mem` to build only that one. Existing indexes are checked
+against the reference's sequence names and lengths and rebuilt if they are
+incomplete, corrupt or from a different assembly. Indexes are built under a
+temporary name and renamed into place, so an interrupted run can simply be re-run.
 
 ## 11. Optional: keep the group's files editable by everyone in it
 

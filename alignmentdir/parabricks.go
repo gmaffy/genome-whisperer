@@ -53,7 +53,7 @@ func prepareGPU(opts *runtimeOpts, refFasta string, alignsOnGPU, verbose bool) e
 			opts.gpuAlign = true
 		} else if _, err := exec.LookPath("bwa"); err == nil {
 			color.Cyan("fq2bam needs a classic BWA index (bwa-mem2's is a different format); building it once ...\n")
-			if iErr := utils.PrepareFasta(refFasta, "bwa-mem", verbose); iErr != nil {
+			if iErr := utils.PrepareFastaFor(refFasta, []string{"bwa-mem"}, opts.threads, verbose); iErr != nil {
 				if opts.gpu.MustUseGPU() {
 					return fmt.Errorf("--gpu on, but building the BWA index for fq2bam failed: %w", iErr)
 				}

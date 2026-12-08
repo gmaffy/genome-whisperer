@@ -258,7 +258,7 @@ var AlignReadsCmd = &cobra.Command{
 			// ----------------------------------------------- Check Paths if bqsr ------------------------------------------ //
 			fmt.Println("Checking reference file index ...")
 
-			pErr := utils.PrepareFasta(referencePath, aligner, verbose)
+			pErr := utils.PrepareFastaFor(referencePath, utils.IndexesForAligner(aligner), threads, verbose)
 
 			if pErr != nil {
 				log.Fatalf("Error preparing reference file: %v", pErr)
