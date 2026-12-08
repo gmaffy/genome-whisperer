@@ -1,6 +1,6 @@
 module github.com/gmaffy/genome-whisperer
 
-go 1.26.0
+go 1.27.4
 
 require (
 	github.com/biogo/hts v1.1.0
