@@ -6,6 +6,7 @@ package cmd
 import (
 	"fmt"
 	"os"
+	"slices"
 
 	"github.com/spf13/cobra"
 )
@@ -46,7 +47,9 @@ var rootCmd = &cobra.Command{
 // Execute adds all child commands to the root command and sets flags appropriately.
 // This is called by main.main(). It only needs to happen once to the rootCmd.
 func Execute() {
-	fmt.Println("genome-whisperer ver 2.0.0")
+	if !slices.Contains(os.Args[1:], "--version") { // --version prints its own line
+		fmt.Println("genome-whisperer ver " + Version)
+	}
 	err := rootCmd.Execute()
 	if err != nil {
 		os.Exit(1)
@@ -54,6 +57,10 @@ func Execute() {
 }
 
 func init() {
+	// --version prints this and exits.
+	rootCmd.Version = Version
+	rootCmd.SetVersionTemplate("genome-whisperer {{.Version}}\n")
+
 	// Flags used by more than one subcommand are defined once here as persistent
 	// flags. Cobra makes them available to every subcommand and lists them under
 	// "Global Flags:" in --help, so a shared flag has exactly one name, shorthand,

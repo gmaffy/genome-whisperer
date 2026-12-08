@@ -1,4 +1,4 @@
-# genome-whisperer (v2.0.0)
+# genome-whisperer (v3.0.0)
 
 A command-line toolkit for plant genomics, written in Go. It takes sequencing reads
 to annotated variants, QTLs, ranked candidate genes and KASP/flanking markers, with
@@ -22,7 +22,7 @@ so an interrupted run resumes where it stopped.
 
 ### Single user
 
-Requires Go 1.26+.
+Requires Go 1.27.4+.
 
 ```bash
 git clone https://github.com/gmaffy/genome-whisperer.git

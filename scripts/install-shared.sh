@@ -206,7 +206,7 @@ if [[ $SKIP_BUILD -eq 0 ]]; then
     log "Building genome-whisperer $VER as $BUILD_USER"
     GO_BIN="$(sudo -u "$BUILD_USER" -i bash -c 'command -v go' 2>/dev/null || true)"
     [[ -n "$GO_BIN" ]] || GO_BIN="/usr/local/go/bin/go"
-    [[ -x "$GO_BIN" ]] || die "go not found; install Go 1.26+ or use --skip-build"
+    [[ -x "$GO_BIN" ]] || die "go not found; install Go 1.27.4+ or use --skip-build"
     BUILD_OUT="$(sudo -u "$BUILD_USER" mktemp -d)"
     sudo -u "$BUILD_USER" -H bash -c "cd '$REPO_DIR' && '$GO_BIN' build -o '$BUILD_OUT/genome-whisperer' ."
     SRC_BIN="$BUILD_OUT/genome-whisperer"

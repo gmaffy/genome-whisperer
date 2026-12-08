@@ -23,10 +23,11 @@ repository checked out at `~/tools/genome-whisperer`. Change them to suit.
 | Java 17 (for GATK) | `/usr/lib/jvm/java-17-openjdk-amd64` |
 | Login umask file (optional) | `/etc/profile.d/genome-whisperer-umask.sh` |
 
-`<version>` is the output of `git describe --tags --always`, for example
-`v2.0.0-4-gcdd03ca`: the last tag, the number of commits since it, and the
-commit. It is unique per commit, which matters because the binary itself always
-reports `ver 2.0.0`.
+`<version>` is the output of `git describe --tags --always`. On a tagged
+release commit it is just the tag, e.g. `v3.0.0`; on a later commit it is the last
+tag, the number of commits since it and the commit, e.g. `v3.0.0-4-gabc1234`. It is
+unique per commit, which matters because the binary itself reports only the release
+(`genome-whisperer --version` prints `genome-whisperer 3.0.0`).
 
 Only `deps/snpEff` is writable by the group (so members can build snpEff
 databases). The install root and every version directory belong to root, so
@@ -35,7 +36,7 @@ nobody can overwrite a release or repoint `current` by accident.
 ## Prerequisites
 
 - Ubuntu with `sudo`.
-- Go 1.26 or newer at `/usr/local/go/bin/go` (needed only to build genome-whisperer).
+- Go 1.27.4 or newer at `/usr/local/go/bin/go` (needed only to build genome-whisperer).
 - Docker with the NVIDIA Container Toolkit, if anyone will use `--gpu` (Parabricks)
   or DeepVariant.
 
@@ -102,7 +103,7 @@ Build as yourself, not with sudo, from a clean, committed checkout:
 cd ~/tools/genome-whisperer
 git fetch --tags
 git status                                     # should show nothing to commit
-VER=$(git describe --tags --always --dirty)    # e.g. v2.0.0-4-gcdd03ca
+VER=$(git describe --tags --always --dirty)    # e.g. v3.0.0, or v3.0.0-4-gabc1234 after the tag
 echo "$VER"                                    # stop if it ends in -dirty: commit first
 /usr/local/go/bin/go build -o /tmp/genome-whisperer-$VER .
 ```
