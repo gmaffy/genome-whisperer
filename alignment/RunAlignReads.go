@@ -712,8 +712,16 @@ func RunAlignReadsConfig(configPath string, threadsPerSample int, bqsr bool, boo
 
 	//------------------------------------------ Run alignment ------------------------------------------------------ //
 
-	// For each sample, this outputs bam. Either bqsr bam or rgmd bams
+	// For each sample, this outputs bam. Either bqsr bam or rgmd bams.
+	// Samples run concurrently, so both lists are guarded by mu.
 	var bams []string
+	var failed []string
+	var mu sync.Mutex
+	fail := func(sn string) {
+		mu.Lock()
+		failed = append(failed, sn)
+		mu.Unlock()
+	}
 	if aligner == "bwa-mem" || aligner == "bowtie2" || aligner == "bwa-mem2" {
 
 		// ----------------------------------------- RUNNING STATS HERE --------------------------------------------- //
@@ -721,6 +729,7 @@ func RunAlignReadsConfig(configPath string, threadsPerSample int, bqsr bool, boo
 			if len(pair) < 4 {
 				fmt.Printf("This read pair is wrongly formated %s\n", pair)
 				fmt.Println("Supply reads in this format: ReadPair: <fwd reads> <rev reads> <sample name> <library name>")
+				fail(fmt.Sprintf("%v (malformed ReadPair line)", pair))
 				continue
 			}
 
@@ -745,11 +754,14 @@ func RunAlignReadsConfig(configPath string, threadsPerSample int, bqsr bool, boo
 					if alErr != nil {
 						jlog.Error("ALIGNMENT", "PROGRAM", "PE_ALIGNMENT", "SAMPLE", sn, "CHROMOSOME", "ALL", "STATUS", fmt.Sprintf("FAILED - %v", alErr))
 						slog.Error("ALIGNMENT", "PROGRAM", "PE_ALIGNMENT", "SAMPLE", sn, "STATUS", fmt.Sprintf("FAILED - %v", alErr))
+						fail(sn)
 						return
 					}
 					jlog.Info("ALIGNMENT", "PROGRAM", "PE_ALIGNMENT", "SAMPLE", sn, "CHROMOSOME", "ALL", "STATUS", "COMPLETED")
 					slog.Info("ALIGNMENT", "PROGRAM", "PE_ALIGNMENT", "SAMPLE", sn, "STATUS", "COMPLETED")
+					mu.Lock()
 					bams = append(bams, bam)
+					mu.Unlock()
 				}
 			}(pair)
 
@@ -762,6 +774,7 @@ func RunAlignReadsConfig(configPath string, threadsPerSample int, bqsr bool, boo
 			if len(se) < 3 {
 				fmt.Printf("This read pair is wrongly formated %s\n", se)
 				fmt.Println("Supply reads in this format: SingleRead: <reads> <sample name> <library name>")
+				fail(fmt.Sprintf("%v (malformed SingleRead line)", se))
 				continue
 			}
 			wg.Add(1)
@@ -784,12 +797,14 @@ func RunAlignReadsConfig(configPath string, threadsPerSample int, bqsr bool, boo
 					if alErr != nil {
 						jlog.Error("ALIGNMENT", "PROGRAM", "PB_ALIGNMENT", "SAMPLE", sn, "CHROMOSOME", "ALL", "STATUS", fmt.Sprintf("FAILED - %v", alErr))
 						slog.Error("ALIGNMENT", "PROGRAM", "PB_ALIGNMENT", "SAMPLE", sn, "STATUS", fmt.Sprintf("FAILED - %v", alErr))
-
+						fail(sn)
 						return
 					}
 					jlog.Info("ALIGNMENT", "PROGRAM", "PB_ALIGNMENT", "SAMPLE", sn, "CHROMOSOME", "ALL", "STATUS", "COMPLETED")
 					slog.Info("ALIGNMENT", "PROGRAM", "PB_ALIGNMENT", "SAMPLE", sn, "STATUS", "COMPLETED")
+					mu.Lock()
 					bams = append(bams, bam)
+					mu.Unlock()
 				}
 
 			}(se)
@@ -800,6 +815,9 @@ func RunAlignReadsConfig(configPath string, threadsPerSample int, bqsr bool, boo
 		Msg := fmt.Sprintf("Aligner %s is not supported", aligner)
 		slog.Error(Msg)
 		return nil, fmt.Errorf("%s", Msg)
+	}
+	if len(failed) > 0 {
+		return bams, fmt.Errorf("%d sample(s) failed: %s", len(failed), strings.Join(failed, ", "))
 	}
 	return bams, nil
 

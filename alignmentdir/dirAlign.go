@@ -256,45 +256,37 @@ type sampleResult struct {
 	err     error
 }
 
-func RunAlignReadsDir(dataDir string, species string, refVer string, refFasta string, genomesDir string, verbose bool, gatkLogLevel string, aligner string, preset string, quick bool, skipVer bool, bqsr bool, bootstrap bool, knownSites []string, threads int, gpu *utils.Parabricks) {
+func RunAlignReadsDir(dataDir string, species string, refVer string, refFasta string, genomesDir string, verbose bool, gatkLogLevel string, aligner string, preset string, quick bool, skipVer bool, bqsr bool, bootstrap bool, knownSites []string, threads int, gpu *utils.Parabricks) error {
 	dInfo, err := os.Stat(dataDir)
 	if err != nil {
-		fmt.Printf("Error accessing data directory: %s\n", dataDir)
-		return
+		return fmt.Errorf("cannot access data directory %s: %w", dataDir, err)
 	}
 	if !dInfo.IsDir() {
-		fmt.Printf("Data directory %s is not a directory\n", dataDir)
-		return
+		return fmt.Errorf("data directory %s is not a directory", dataDir)
 	}
 
 	if species == "" {
-		fmt.Println("Please provide species name")
-		return
+		return fmt.Errorf("please provide species name (--species)")
 	}
 	if refVer == "" {
-		fmt.Println("Please provide reference version name")
-		return
+		return fmt.Errorf("please provide reference version name (--ref-version)")
 	}
 
 	resolvedFasta, resolveErr := resolveRefFasta(refFasta, genomesDir, species, refVer)
 	if resolveErr != nil {
-		color.Red("Could not resolve reference fasta: %v\n", resolveErr)
-		return
+		return fmt.Errorf("could not resolve reference fasta: %w", resolveErr)
 	}
 
 	fastaInfo, err := os.Stat(resolvedFasta)
 	if err != nil {
-		fmt.Printf("Error accessing reference fasta file: %s\n", resolvedFasta)
-		return
+		return fmt.Errorf("cannot access reference fasta file %s: %w", resolvedFasta, err)
 	}
 	if !fastaInfo.Mode().IsRegular() {
-		fmt.Printf("Reference fasta file: %s is not a regular file\n", resolvedFasta)
-		return
+		return fmt.Errorf("reference fasta file %s is not a regular file", resolvedFasta)
 	}
 
 	if dicfErr := utils.EnsureGatkDict(resolvedFasta); dicfErr != nil {
-		fmt.Printf("%v\n", dicfErr)
-		return
+		return dicfErr
 	}
 
 	// --aligner names the SHORT-read aligner here. Long-read samples are
@@ -302,15 +294,13 @@ func RunAlignReadsDir(dataDir string, species string, refVer string, refFasta st
 	// for the run: alignPairedReads has no arm for it and would fail every
 	// short-read sample individually, after the scan, hours in.
 	if aligner == "pbmm2" {
-		color.Red("--aligner pbmm2 is not valid in data-dir mode.\n")
-		color.Red("Short-read samples need bwa-mem, bwa-mem2 or bowtie2; long-read samples are\n")
-		color.Red("aligned with pbmm2 automatically, whatever --aligner says.\n")
-		return
+		return fmt.Errorf("--aligner pbmm2 is not valid in data-dir mode.\n" +
+			"Short-read samples need bwa-mem, bwa-mem2 or bowtie2; long-read samples are\n" +
+			"aligned with pbmm2 automatically, whatever --aligner says")
 	}
 
 	if presetErr := validatePreset(preset); presetErr != nil {
-		color.Red("%v\n", presetErr)
-		return
+		return presetErr
 	}
 
 	// BQSR is applied per sample, not per run: short-read samples are
@@ -318,17 +308,14 @@ func RunAlignReadsDir(dataDir string, species string, refVer string, refFasta st
 	// the two kinds coexist under one --bqsr.
 	if bqsr {
 		if len(knownSites) == 0 && !bootstrap {
-			color.Red("BQSR requested: either provide known-sites or enable bootstrap.\n")
-			return
+			return fmt.Errorf("BQSR requested: either provide known-sites or enable bootstrap")
 		}
 		if len(knownSites) > 0 && bootstrap {
-			color.Red("Choose either known-sites OR bootstrap, not both.\n")
-			return
+			return fmt.Errorf("choose either known-sites OR bootstrap, not both")
 		}
 		for _, ks := range knownSites {
 			if _, err := os.Stat(ks); err != nil {
-				color.Red("Known-sites file not found: %s\n", ks)
-				return
+				return fmt.Errorf("known-sites file not found: %s", ks)
 			}
 		}
 	}
@@ -336,12 +323,11 @@ func RunAlignReadsDir(dataDir string, species string, refVer string, refFasta st
 	color.Cyan("===================== Getting directories with the clean_reads directories =====================\n")
 	cleanReadsDirs, err := getPathsWithCleanReadsDir(dataDir, species)
 	if err != nil {
-		color.Red("Error finding samples dirs: %v\n", err)
-		return
+		return fmt.Errorf("error finding sample dirs: %w", err)
 	}
 	if len(cleanReadsDirs) == 0 {
 		color.Yellow("No samples dirs found under %s/%s\n", dataDir, species)
-		return
+		return nil
 	}
 	color.Green("Sample dirs found: %d\n", len(cleanReadsDirs))
 	var (
@@ -479,7 +465,10 @@ func RunAlignReadsDir(dataDir string, species string, refVer string, refFasta st
 	}
 
 	if len(tasks) == 0 {
-		return
+		if len(scanFailures) > 0 {
+			return fmt.Errorf("nothing to run, and %d sample(s) failed the scan: %s", len(scanFailures), strings.Join(scanFailures, ", "))
+		}
+		return nil
 	}
 
 	totalCores := runtime.NumCPU()
@@ -506,8 +495,7 @@ func RunAlignReadsDir(dataDir string, species string, refVer string, refFasta st
 		}
 	}
 	if gpuErr := prepareGPU(&opts, resolvedFasta, alignsOnGPU, verbose); gpuErr != nil {
-		color.Red("%v\n", gpuErr)
-		return
+		return gpuErr
 	}
 
 	// pbmm2's tools are only required once the scan says the tree actually
@@ -530,8 +518,7 @@ func RunAlignReadsDir(dataDir string, species string, refVer string, refFasta st
 		gpuLongReads := opts.gpu.Active() && mm2OK
 		if depErr := utils.CheckDeps([]string{"pbmm2"}); depErr != nil {
 			if !gpuLongReads {
-				color.Red("Long-read samples are queued but their tools are missing: %v\n", depErr)
-				return
+				return fmt.Errorf("long-read samples are queued but their tools are missing: %w", depErr)
 			}
 			color.Yellow("pbmm2 is not installed: long-read samples align on the GPU only, with no CPU fall back.\n")
 		} else {
@@ -540,8 +527,7 @@ func RunAlignReadsDir(dataDir string, species string, refVer string, refFasta st
 			// racing to write the same file.
 			refIndex, idxErr := alignment.EnsurePbmm2Index(resolvedFasta, preset, verbose)
 			if idxErr != nil {
-				color.Red("Could not prepare the pbmm2 reference index: %v\n", idxErr)
-				return
+				return fmt.Errorf("could not prepare the pbmm2 reference index: %w", idxErr)
 			}
 			for i := range tasks {
 				if tasks[i].longRead {
@@ -628,6 +614,10 @@ func RunAlignReadsDir(dataDir string, species string, refVer string, refFasta st
 	if len(scanFailures) > 0 {
 		color.Red("Scan failures:              %s\n", strings.Join(scanFailures, ", "))
 	}
+	if n := len(failed) + len(scanFailures); n > 0 {
+		return fmt.Errorf("%d sample(s) did not complete (failed: %d, scan failures: %d)", n, len(failed), len(scanFailures))
+	}
+	return nil
 }
 
 func getPathsWithCleanReadsDir(dataDir, species string) ([]string, error) {

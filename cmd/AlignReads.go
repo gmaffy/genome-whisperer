@@ -204,20 +204,15 @@ var AlignReadsCmd = &cobra.Command{
 			}
 
 			bams, err := alignment.RunAlignReadsConfig(configFile, threads, bqsr, bootstrap, aligner, preset, gatkLogLevel, verbose, outputFmt)
+			fmt.Printf("%v BAMs generated\n", len(bams))
 			if err != nil {
-				fmt.Println(err)
-				return
-			} else {
-				fmt.Printf("%v BAMs generated", len(bams))
+				log.Fatalf("AlignReads failed: %v", err)
 			}
 		} else if dataDir != "" {
 			fmt.Printf("Running Variant Calling using Plennegy data directory structure: %s\n", color.BlueString(dataDir))
-			_, err := os.Stat(dataDir)
-			if err != nil {
-				fmt.Printf("Data directory %s does not exist", dataDir)
-				return
+			if err := alignmentdir.RunAlignReadsDir(dataDir, speciesName, refVer, referencePath, genomesDir, verbose, gatkLogLevel, aligner, preset, quick, skipVerification, bqsr, bootstrap, knownSites, threads, gpu); err != nil {
+				log.Fatalf("AlignReads failed: %v", err)
 			}
-			alignmentdir.RunAlignReadsDir(dataDir, speciesName, refVer, referencePath, genomesDir, verbose, gatkLogLevel, aligner, preset, quick, skipVerification, bqsr, bootstrap, knownSites, threads, gpu)
 		} else {
 			//fmt.Println("inline ...")
 			_, refErr := os.Stat(referencePath)
@@ -225,18 +220,15 @@ var AlignReadsCmd = &cobra.Command{
 			_, revErr := os.Stat(reversePath)
 
 			if refErr != nil {
-				fmt.Printf("Reference genome path: %s, is not valid\n", referencePath)
-				return
+				log.Fatalf("Reference genome path: %s, is not valid\n", referencePath)
 			}
 
 			if fwdErr != nil {
-				fmt.Printf("Forward reads path %s, is not valid\n", forwardPath)
-				return
+				log.Fatalf("Forward reads path %s, is not valid\n", forwardPath)
 			}
 
 			if revErr != nil {
-				fmt.Printf("Reverse reads path %s, is not valid\n", reversePath)
-				return
+				log.Fatalf("Reverse reads path %s, is not valid\n", reversePath)
 			}
 
 			outInfo, outErr := os.Stat(outDir)
@@ -246,26 +238,21 @@ var AlignReadsCmd = &cobra.Command{
 				if os.IsNotExist(outErr) {
 					fmt.Printf("Output directory: %s does not exist. Attempting to create it.\n", outDir)
 					if createErr := os.MkdirAll(outDir, 0755); createErr != nil {
-						fmt.Printf("Failed to create output directory %s: %v\n", outDir, createErr)
-						return
+						log.Fatalf("Failed to create output directory %s: %v\n", outDir, createErr)
 					}
 					fmt.Printf("Output directory %s created successfully.\n", outDir)
 				} else {
-					fmt.Printf("Error accessing output directory %s: %v\n", outDir, outErr)
-					return
+					log.Fatalf("Error accessing output directory %s: %v\n", outDir, outErr)
 				}
 			} else if !outInfo.IsDir() {
-				fmt.Printf("Output Directory %s file path is not a directory\n", outDir)
-				return
+				log.Fatalf("Output Directory %s file path is not a directory\n", outDir)
 			}
 
 			if sampleName == "" {
-				fmt.Println("Please provide a sample name with --sample")
-				return
+				log.Fatalln("Please provide a sample name with --sample")
 			}
 			if libName == "" {
-				fmt.Println("Please provide a library name with --library")
-				return
+				log.Fatalln("Please provide a library name with --library")
 			}
 			fmt.Printf("All paths PASSED...\n ")
 			// ----------------------------------------------- Check Paths if bqsr ------------------------------------------ //
@@ -280,12 +267,10 @@ var AlignReadsCmd = &cobra.Command{
 			if bqsr {
 				fmt.Println("Aligning with BQSR")
 				if aligner == "pbmm2" {
-					fmt.Println("We do not support BQSR for pbmm2 aligner. Please use bwa-mem or bowtie2 aligner or disable BQSR")
-					return
+					log.Fatalln("We do not support BQSR for pbmm2 aligner. Please use bwa-mem or bowtie2 aligner or disable BQSR")
 				}
 				if len(knownSites) == 0 && !bootstrap {
-					fmt.Println("Either pass a known-sites file or enable bootstrap method")
-					return
+					log.Fatalln("Either pass a known-sites file or enable bootstrap method")
 				} else if len(knownSites) > 0 {
 					fmt.Println("Running with known-sites flag")
 					// ---------------------------- Checking Known sites file paths ----------------------------------------- //
@@ -297,19 +282,16 @@ var AlignReadsCmd = &cobra.Command{
 						}
 					}
 					if bootstrap {
-						fmt.Println("Choose either pass a known-sites file or enable bootstrap method, but not both")
-						return
+						log.Fatalln("Choose either pass a known-sites file or enable bootstrap method, but not both")
 					}
 				}
 			}
 			logFilePath := outDir + "/alignment.log"
 			bam, err := alignment.RunAlignReads(referencePath, forwardPath, reversePath, sePath, sampleName, libName, outDir, threads, aligner, knownSites, bqsr, bootstrap, logFilePath, preset, gatkLogLevel, verbose, outputFmt)
 			if err != nil {
-				return
-			} else {
-				fmt.Printf("BAM file generated: %s\n", bam)
-				return
+				log.Fatalf("AlignReads failed: %v", err)
 			}
+			fmt.Printf("BAM file generated: %s\n", bam)
 		}
 
 	},

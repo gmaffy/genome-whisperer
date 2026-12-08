@@ -199,7 +199,7 @@ func TestProcessSampleAlignsWithFq2Bam(t *testing.T) {
 		t.Error("fq2bam route should not write a sorted.bam")
 	}
 	got := calls(t, log)
-	for _, want := range []string{"pbrun fq2bam", `@RG\tID:S1.1\tSM:S1\tLB:S1_1\tPL:BGISEQ`, "--bwa-options=-M -Y", "--out-bam " + rgmd} {
+	for _, want := range []string{"pbrun fq2bam", `@RG\tID:S1.1\tSM:S1\tLB:S1_1\tPL:BGISEQ\tPU:S1.1`, "--bwa-options=-M -Y", "--out-bam " + rgmd} {
 		if !strings.Contains(got, want) {
 			t.Errorf("fq2bam call missing %q:\n%s", want, got)
 		}

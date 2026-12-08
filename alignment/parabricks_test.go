@@ -12,7 +12,7 @@ import (
 )
 
 func TestReadGroupMatchesCPUAligners(t *testing.T) {
-	if got := ReadGroup("S1", "S1_1"); got != `@RG\tID:S1.1\tSM:S1\tLB:S1_1\tPL:BGISEQ` {
+	if got := ReadGroup("S1", "S1_1"); got != `@RG\tID:S1.1\tSM:S1\tLB:S1_1\tPL:BGISEQ\tPU:S1.1` {
 		t.Errorf("ReadGroup = %s", got)
 	}
 }

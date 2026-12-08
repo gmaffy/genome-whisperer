@@ -51,7 +51,7 @@ func HasBwaIndex(ref string) bool {
 // CPU and GPU alignments of a sample carry identical read groups — the sample
 // name in SM is what MergeGvcfs joins the cohort on.
 func ReadGroup(sampleName, libName string) string {
-	return fmt.Sprintf("@RG\\tID:%s.1\\tSM:%s\\tLB:%s\\tPL:BGISEQ", sampleName, sampleName, libName)
+	return fmt.Sprintf("@RG\\tID:%s.1\\tSM:%s\\tLB:%s\\tPL:BGISEQ\\tPU:%s.1", sampleName, sampleName, libName, sampleName)
 }
 
 // RgmdMetricsPath is the duplicate-metrics file beside an RGMD bam or cram:
