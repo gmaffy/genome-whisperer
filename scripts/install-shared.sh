@@ -2,16 +2,25 @@
 #
 # install-shared.sh — install genome-whisperer for every user on this server.
 #
-# Layout (see step-by-step-gw-installation.md for the same steps by hand):
+# Two ways to make it available; both share this layout:
 #   /opt/genome-whisperer/<version>/bin/genome-whisperer   one directory per build;
 #                                                         <version> is `git describe`
-#   /opt/genome-whisperer/current -> <version>             the version people run
 #   /opt/genome-whisperer/deps/snpEff/                     official snpEff, group-writable so any
 #                                                         member can build databases (CreateSnpEffDB)
-#   /opt/genome-whisperer/deps/gatk-<ver>/                 GATK, run on Java 17 via a wrapper
+#   /opt/genome-whisperer/deps/gatk-<ver>/                 GATK
 #   /opt/genome-whisperer/deps/glnexus/                    glnexus_cli (optional, --with-glnexus)
+#
+# Link mode (default; step-by-step-gw-installation.md does the same by hand):
+#   /opt/genome-whisperer/current -> <version>             the version people run
 #   /usr/local/bin/genome-whisperer -> /opt/genome-whisperer/current/bin/genome-whisperer
-#   /usr/local/bin/{snpEff,gatk[,glnexus_cli]}
+#   /usr/local/bin/{snpEff,gatk[,glnexus_cli]}              gatk is a wrapper running GATK 4.6 on Java 17
+#
+# Module mode (--modules; step-by-step-gw-module_install.md does the same by hand):
+#   /opt/genome-whisperer/modulefiles/genome-whisperer/<version>   one module per build
+#   /opt/genome-whisperer/modulefiles/genome-whisperer/.version    the default version
+#   `module load genome-whisperer[/<version>]` puts genome-whisperer, snpEff, gatk and
+#   glnexus_cli on PATH straight from /opt. Nothing goes in /usr/local/bin; GATK 4.7
+#   runs on the default Java, so there is no wrapper.
 #
 # Everything else (samtools, bcftools, bwa, R, ...) comes from apt into /usr/bin.
 #
@@ -19,8 +28,13 @@
 #   sudo scripts/install-shared.sh [options]
 #
 # Options:
+#   --modules              module mode (see above): install Environment Modules and a
+#                          modulefile per version instead of links in /usr/local/bin.
+#                          Removes the /usr/local/bin links and `current` this script
+#                          made in link mode. --list and --activate detect module mode
+#                          on their own.
 #   --group NAME           group that owns the install and may write to snpEff   (default: plennegy_research)
-#   --gatk-version VER     GATK release to install                               (default: 4.6.2.0)
+#   --gatk-version VER     GATK release to install          (default: 4.6.2.0; 4.7.0.0 with --modules)
 #   --with-glnexus         also install glnexus_cli (needed for --merger glnexus)
 #   --docker-users U1,U2   add these users to the docker group (DeepVariant / Parabricks).
 #                          NOTE: docker group membership is equivalent to root access.
@@ -28,23 +42,24 @@
 #                          at login, so shared outputs stay editable by the team
 #   --skip-apt             don't install apt packages or the gsalib R package
 #   --skip-build           don't rebuild; install the ./genome-whisperer binary already in the repo
-#   --no-activate          install the new version but leave `current` where it is
+#   --no-activate          install the new version but leave the current/default one as it is
 #   --allow-dirty          install even if the checkout has uncommitted changes
-#   --activate VERSION     only point `current` at an already-installed VERSION (switch or
-#                          roll back), then exit
-#   --list                 list installed versions and which one is current, then exit
+#   --activate VERSION     only make an already-installed VERSION the one people get
+#                          (`current`, or the module default), then exit
+#   --list                 list installed versions and which one is current/default, then exit
 #   -h, --help             show this help
 #
 # Re-running is safe: finished steps are skipped and a version that is already
 # installed is replaced in place.
-# To update genome-whisperer later:  git pull && sudo scripts/install-shared.sh --skip-apt
+# To update genome-whisperer later:  git pull && sudo scripts/install-shared.sh --skip-apt [--modules]
 
 set -euo pipefail
 
 # ----------------------------------------------------------------- defaults --
 
 GROUP="plennegy_research"
-GATK_VERSION="4.6.2.0"
+GATK_VERSION=""                 # set after argument parsing: depends on --modules
+MODULES=0
 GLNEXUS_VERSION="1.4.1"
 WITH_GLNEXUS=0
 DOCKER_USERS=""
@@ -58,6 +73,8 @@ LIST_ONLY=0
 
 PREFIX="${GW_PREFIX:-/opt/genome-whisperer}"        # override only for testing
 BIN_LINK_DIR="${GW_BIN_LINK_DIR:-/usr/local/bin}"
+MODULESPATH_FILE="${GW_MODULESPATH_FILE:-/etc/environment-modules/modulespath}"
+MODULES_INIT="${GW_MODULES_INIT:-/etc/profile.d/modules.sh}"   # defines `module`
 SNPEFF_URL="${SNPEFF_URL:-https://snpeff.odsp.astrazeneca.com/versions/snpEff_latest_core.zip}"
 CRAN_URL="${CRAN_URL:-https://cloud.r-project.org}"
 JAVA17_HOME="/usr/lib/jvm/java-17-openjdk-amd64"
@@ -66,10 +83,12 @@ APT_PACKAGES=(
     samtools bcftools tabix
     bwa bwa-mem2 bowtie2 minimap2
     ncbi-blast+ bedtools seqtk gffread megahit
-    default-jre-headless openjdk-17-jre-headless
+    default-jre-headless
     r-base-core r-cran-ggplot2 r-cran-gplots
     python3 curl unzip git
 )
+APT_LINK_MODE=(openjdk-17-jre-headless)   # GATK 4.6 wrapper
+APT_MODULE_MODE=(environment-modules)
 
 # ------------------------------------------------------------------ helpers --
 
@@ -83,6 +102,7 @@ usage() { sed -n '2,/^$/{s/^# \{0,1\}//;p}' "$0"; exit 0; }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --modules)       MODULES=1; shift ;;
         --group)         GROUP="$2"; shift 2 ;;
         --gatk-version)  GATK_VERSION="$2"; shift 2 ;;
         --with-glnexus)  WITH_GLNEXUS=1; shift ;;
@@ -99,31 +119,62 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+MODDIR="$PREFIX/modulefiles/genome-whisperer"
+
+# --list and --activate work out the mode from what is installed: module mode
+# once there are modulefiles and no `current` link.
+if [[ $MODULES -eq 0 && -d "$MODDIR" && ! -L "$PREFIX/current" ]]; then
+    MODULES=1
+fi
+[[ -n "$GATK_VERSION" ]] || { [[ $MODULES -eq 1 ]] && GATK_VERSION="4.7.0.0" || GATK_VERSION="4.6.2.0"; }
+
+# The version people get: the `current` link, or the module default.
+current_version() {
+    if [[ $MODULES -eq 1 ]]; then
+        [[ -f "$MODDIR/.version" ]] && sed -n 's/^set ModulesVersion "\(.*\)"$/\1/p' "$MODDIR/.version"
+    else
+        [[ -L "$PREFIX/current" ]] && readlink "$PREFIX/current"
+    fi
+    return 0
+}
+
 # A version directory is anything under $PREFIX with bin/genome-whisperer in it.
 list_versions() {
-    local cur=""
-    [[ -L "$PREFIX/current" ]] && cur="$(readlink "$PREFIX/current")"
-    local found=0
+    local cur label found=0
+    cur="$(current_version)"
+    [[ $MODULES -eq 1 ]] && label=default || label=current
     for d in "$PREFIX"/*/; do
         d="${d%/}"; v="${d##*/}"
-        [[ "$v" == current || "$v" == deps ]] && continue
+        [[ "$v" == current || "$v" == deps || "$v" == modulefiles ]] && continue
         [[ -x "$d/bin/genome-whisperer" ]] || continue
         found=1
-        if [[ "$v" == "$cur" ]]; then printf '  * %s (current)\n' "$v"; else printf '    %s\n' "$v"; fi
+        local note=""
+        [[ $MODULES -eq 1 && ! -f "$MODDIR/$v" ]] && note=" (no module)"
+        if [[ "$v" == "$cur" ]]; then printf '  * %s (%s)%s\n' "$v" "$label" "$note"; else printf '    %s%s\n' "$v" "$note"; fi
     done
     [[ $found -eq 1 ]] || echo "  (no versions installed under $PREFIX)"
 }
 
-# Point $PREFIX/current at a version. The link is made under a temporary name
-# and renamed over the old one, so `current` never disappears, even for a run
-# that starts mid-switch.
+# Make a version the one people get.
+# Link mode: point $PREFIX/current at it. The link is made under a temporary
+# name and renamed over the old one, so `current` never disappears, even for a
+# run that starts mid-switch.
+# Module mode: make it the module default (written the same way).
 activate() {
     local ver="$1"
     [[ -x "$PREFIX/$ver/bin/genome-whisperer" ]] || die "version '$ver' is not installed (see --list)"
-    ln -sfn "$ver" "$PREFIX/current.new"
-    mv -T "$PREFIX/current.new" "$PREFIX/current"
-    ln -sfn "$PREFIX/current/bin/genome-whisperer" "$BIN_LINK_DIR/genome-whisperer"
-    echo "  current -> $ver"
+    if [[ $MODULES -eq 1 ]]; then
+        [[ -f "$MODDIR/$ver" ]] || die "version '$ver' has no module in $MODDIR (install it with --modules)"
+        printf '#%%Module1.0\nset ModulesVersion "%s"\n' "$ver" > "$MODDIR/.version.new"
+        chmod 0644 "$MODDIR/.version.new"
+        mv -f "$MODDIR/.version.new" "$MODDIR/.version"
+        echo "  module default -> genome-whisperer/$ver"
+    else
+        ln -sfn "$ver" "$PREFIX/current.new"
+        mv -T "$PREFIX/current.new" "$PREFIX/current"
+        ln -sfn "$PREFIX/current/bin/genome-whisperer" "$BIN_LINK_DIR/genome-whisperer"
+        echo "  current -> $ver"
+    fi
 }
 
 if [[ $LIST_ONLY -eq 1 ]]; then
@@ -157,16 +208,25 @@ VER="$(sudo -u "$BUILD_USER" git -C "$REPO_DIR" describe --tags --always --dirty
 if [[ "$VER" == *-dirty && $ALLOW_DIRTY -eq 0 ]]; then
     die "the checkout has uncommitted changes ($VER). Commit them first, or pass --allow-dirty"
 fi
-[[ "$VER" != current && "$VER" != deps && "$VER" != */* ]] || die "unusable version name '$VER'"
+[[ "$VER" != current && "$VER" != deps && "$VER" != modulefiles && "$VER" != */* && "$VER" != .* ]] \
+    || die "unusable version name '$VER'"
 VER_DIR="$PREFIX/$VER"
-echo "Installing genome-whisperer $VER"
+if [[ $MODULES -eq 1 ]]; then
+    echo "Installing genome-whisperer $VER (module mode)"
+else
+    echo "Installing genome-whisperer $VER"
+fi
 
 # ---------------------------------------------------------------------- apt --
 
 if [[ $SKIP_APT -eq 0 ]]; then
     log "Installing apt packages"
     apt-get update
-    DEBIAN_FRONTEND=noninteractive apt-get install -y "${APT_PACKAGES[@]}"
+    if [[ $MODULES -eq 1 ]]; then
+        DEBIAN_FRONTEND=noninteractive apt-get install -y "${APT_PACKAGES[@]}" "${APT_MODULE_MODE[@]}"
+    else
+        DEBIAN_FRONTEND=noninteractive apt-get install -y "${APT_PACKAGES[@]}" "${APT_LINK_MODE[@]}"
+    fi
 
     # GATK's BQSR plot script (AnalyzeCovariates) also needs gsalib, which
     # Ubuntu does not package. Installed as root, it goes into the system
@@ -225,17 +285,20 @@ install -o root -g "$GROUP" -m 0755 "$SRC_BIN" "$VER_DIR/bin/.genome-whisperer.n
 mv -f "$VER_DIR/bin/.genome-whisperer.new" "$VER_DIR/bin/genome-whisperer"
 [[ $SKIP_BUILD -eq 0 ]] && rm -rf "$BUILD_OUT"
 
-if [[ $NO_ACTIVATE -eq 1 ]]; then
-    log "Not activating $VER (--no-activate)"
-    if [[ -L "$PREFIX/current" ]]; then
-        echo "  current stays -> $(readlink "$PREFIX/current")"
+# Link mode activates here; module mode does it once the modulefiles exist.
+if [[ $MODULES -eq 0 ]]; then
+    if [[ $NO_ACTIVATE -eq 1 ]]; then
+        log "Not activating $VER (--no-activate)"
+        if [[ -L "$PREFIX/current" ]]; then
+            echo "  current stays -> $(readlink "$PREFIX/current")"
+        else
+            warn "there is no current version yet; run: sudo $0 --activate $VER"
+        fi
+        echo "  try it with: $VER_DIR/bin/genome-whisperer --help"
     else
-        warn "there is no current version yet; run: sudo $0 --activate $VER"
+        log "Activating $VER"
+        activate "$VER"
     fi
-    echo "  try it with: $VER_DIR/bin/genome-whisperer --help"
-else
-    log "Activating $VER"
-    activate "$VER"
 fi
 
 # ------------------------------------------------------------------ snpEff --
@@ -263,12 +326,23 @@ chgrp -R "$GROUP" "$SNPEFF_DIR"
 chmod -R g+rwX "$SNPEFF_DIR"
 find "$SNPEFF_DIR" -type d -exec chmod g+s {} +
 chmod 0755 "$SNPEFF_DIR/scripts/snpEff"
-ln -sfn "$SNPEFF_DIR/scripts/snpEff" "$BIN_LINK_DIR/snpEff"
+if [[ $MODULES -eq 0 ]]; then
+    # The stock launcher finds snpEff.jar one directory above "$0" without
+    # following symlinks, so run through $BIN_LINK_DIR/snpEff it looks for
+    # /usr/local/snpEff.jar. Make it resolve its own link first (idempotent).
+    # Module mode runs it from scripts/ itself and needs neither.
+    sed -i '/^jardir=/{/readlink/!s|dirname "\$0"|dirname "$(readlink -f "$0")"|}' "$SNPEFF_DIR/scripts/snpEff"
+    grep -q '^jardir=.*readlink -f' "$SNPEFF_DIR/scripts/snpEff" \
+        || warn "could not patch $SNPEFF_DIR/scripts/snpEff to follow its symlink; 'snpEff' on PATH may not find snpEff.jar"
+    ln -sfn "$SNPEFF_DIR/scripts/snpEff" "$BIN_LINK_DIR/snpEff"
+fi
 
 # -------------------------------------------------------------------- GATK --
 #
-# GATK 4.6 targets Java 17; the system default java is newer, so the gatk
-# command is a small wrapper that puts Java 17 first on PATH.
+# Link mode: GATK 4.6 targets Java 17; the system default java is newer, so
+# the gatk command is a small wrapper that puts Java 17 first on PATH.
+# Module mode: GATK 4.7 runs on the default Java and the module puts its own
+# directory on PATH, so there is no wrapper.
 
 GATK_DIR="$PREFIX/deps/gatk-$GATK_VERSION"
 if [[ -x "$GATK_DIR/gatk" ]]; then
@@ -285,8 +359,9 @@ fi
 chgrp -R "$GROUP" "$GATK_DIR"
 chmod -R g+rX,o+rX "$GATK_DIR"
 
-[[ -x "$JAVA17_HOME/bin/java" ]] || warn "Java 17 not found at $JAVA17_HOME; gatk will use the default java"
-cat > "$BIN_LINK_DIR/gatk" <<EOF
+if [[ $MODULES -eq 0 ]]; then
+    [[ -x "$JAVA17_HOME/bin/java" ]] || warn "Java 17 not found at $JAVA17_HOME; gatk will use the default java"
+    cat > "$BIN_LINK_DIR/gatk" <<EOF
 #!/usr/bin/env bash
 # Installed by genome-whisperer scripts/install-shared.sh
 if [[ -x "$JAVA17_HOME/bin/java" ]]; then
@@ -295,7 +370,8 @@ if [[ -x "$JAVA17_HOME/bin/java" ]]; then
 fi
 exec "$GATK_DIR/gatk" "\$@"
 EOF
-chmod 0755 "$BIN_LINK_DIR/gatk"
+    chmod 0755 "$BIN_LINK_DIR/gatk"
+fi
 
 # ----------------------------------------------------------------- GLnexus --
 
@@ -310,7 +386,83 @@ if [[ $WITH_GLNEXUS -eq 1 ]]; then
             "https://github.com/dnanexus-rnd/GLnexus/releases/download/v$GLNEXUS_VERSION/glnexus_cli"
         chmod 0755 "$GLNEXUS_DIR/glnexus_cli"
     fi
-    ln -sfn "$GLNEXUS_DIR/glnexus_cli" "$BIN_LINK_DIR/glnexus_cli"
+    [[ $MODULES -eq 0 ]] && ln -sfn "$GLNEXUS_DIR/glnexus_cli" "$BIN_LINK_DIR/glnexus_cli"
+fi
+
+# ----------------------------------------------------------------- modules --
+
+if [[ $MODULES -eq 1 ]]; then
+    log "Writing modulefiles to $MODDIR"
+    install -d -o root -g "$GROUP" -m 0755 "$PREFIX/modulefiles" "$MODDIR"
+
+    # One modulefile shared by every version; the version is the name of the
+    # stub that reads it. Rewritten on every run, so it always names the GATK
+    # (and GLnexus) installed now.
+    glnexus_line=""
+    [[ -x "$PREFIX/deps/glnexus/glnexus_cli" ]] && glnexus_line='prepend-path PATH $root/deps/glnexus'
+    cat > "$MODDIR/.common.new" <<EOF
+#%Module1.0
+# Written by genome-whisperer scripts/install-shared.sh --modules; rewritten on every run.
+# Shared by every genome-whisperer version: the version is the modulefile's name.
+set version [file tail [module-info name]]
+set root    $PREFIX
+
+module-whatis "genome-whisperer \$version (plant genomics pipeline) with snpEff, GATK $GATK_VERSION${glnexus_line:+ and GLnexus}"
+conflict genome-whisperer
+
+if {![file isdirectory \$root/\$version/bin]} {
+    error "genome-whisperer \$version is not installed in \$root/\$version"
+}
+
+${glnexus_line}
+prepend-path PATH \$root/deps/gatk-$GATK_VERSION
+prepend-path PATH \$root/deps/snpEff/scripts
+prepend-path PATH \$root/\$version/bin
+setenv GENOME_WHISPERER_VERSION \$version
+EOF
+    chmod 0644 "$MODDIR/.common.new"
+    mv -f "$MODDIR/.common.new" "$MODDIR/.common"
+
+    printf '#%%Module1.0\nsource [file join [file dirname $ModulesCurrentModulefile] .common]\n' > "$MODDIR/$VER"
+    chmod 0644 "$MODDIR/$VER"
+    echo "  module genome-whisperer/$VER"
+
+    if [[ $NO_ACTIVATE -eq 1 && -f "$MODDIR/.version" ]]; then
+        echo "  default stays genome-whisperer/$(current_version) (--no-activate)"
+    else
+        [[ $NO_ACTIVATE -eq 1 ]] && warn "no default module yet, so $VER becomes the default despite --no-activate"
+        activate "$VER"
+    fi
+
+    # Every user's `module avail` searches the directories listed here.
+    if [[ -f "$MODULESPATH_FILE" ]]; then
+        if grep -qxF "$PREFIX/modulefiles" "$MODULESPATH_FILE"; then
+            echo "  $PREFIX/modulefiles is already in $MODULESPATH_FILE"
+        else
+            echo "$PREFIX/modulefiles" >> "$MODULESPATH_FILE"
+            echo "  added $PREFIX/modulefiles to $MODULESPATH_FILE"
+        fi
+    else
+        warn "$MODULESPATH_FILE not found (is environment-modules installed?); users need: module use $PREFIX/modulefiles"
+    fi
+
+    # Leftovers of link mode: only what this script made there, i.e. links
+    # into $PREFIX and its own gatk wrapper. Anything else is left alone.
+    for t in genome-whisperer snpEff glnexus_cli gatk; do
+        f="$BIN_LINK_DIR/$t"
+        ours=0
+        if [[ -L "$f" ]]; then
+            [[ "$(readlink "$f")" == "$PREFIX"/* ]] && ours=1
+        elif [[ -f "$f" ]] && grep -q 'Installed by genome-whisperer scripts/install-shared.sh' "$f" 2>/dev/null; then
+            ours=1
+        fi
+        if [[ $ours -eq 1 ]]; then
+            rm -f "$f" && echo "  removed link-mode $f"
+        fi
+    done
+    if [[ -L "$PREFIX/current" ]]; then
+        rm -f "$PREFIX/current" && echo "  removed link-mode $PREFIX/current (the module default replaces it)"
+    fi
 fi
 
 # ------------------------------------------------------------------ docker --
@@ -343,8 +495,24 @@ fi
 
 # ------------------------------------------------------------------ verify --
 
-log "Checking what is on PATH"
 missing=0
+if [[ $MODULES -eq 1 ]]; then
+    # Check through a real `module load` in a fresh shell, as a user would.
+    log "Checking: module load genome-whisperer/$VER"
+    if [[ -f "$MODULES_INIT" ]]; then
+        CHECK_PATH="$(bash -c "source '$MODULES_INIT' >/dev/null 2>&1; module use '$PREFIX/modulefiles' && module load 'genome-whisperer/$VER' && printf '%s' \"\$PATH\"" 2>&1)" \
+            || { warn "module load genome-whisperer/$VER failed: $CHECK_PATH"; missing=1; CHECK_PATH=""; }
+    else
+        warn "$MODULES_INIT not found (is environment-modules installed?); checking the module's PATH directly"
+        CHECK_PATH=""
+    fi
+    if [[ -z "$CHECK_PATH" ]]; then
+        CHECK_PATH="$VER_DIR/bin:$SNPEFF_DIR/scripts:$GATK_DIR:$PREFIX/deps/glnexus:$PATH"
+    fi
+    export PATH="$CHECK_PATH"
+fi
+
+log "Checking what is on PATH"
 for t in genome-whisperer samtools bcftools tabix bgzip bwa bwa-mem2 bowtie2 minimap2 \
          blastp bedtools seqtk gffread megahit java gatk snpEff Rscript; do
     if p="$(command -v "$t")"; then
@@ -354,7 +522,7 @@ for t in genome-whisperer samtools bcftools tabix bgzip bwa bwa-mem2 bowtie2 min
     fi
 done
 [[ $WITH_GLNEXUS -eq 1 ]] && printf '  %-18s %s\n' glnexus_cli "$(command -v glnexus_cli || echo MISSING)"
-if [[ -e "$BIN_LINK_DIR/genome-whisperer" ]]; then
+if [[ $MODULES -eq 0 && -e "$BIN_LINK_DIR/genome-whisperer" ]]; then
     printf '  %-18s %s\n' "(resolves to)" "$(readlink -f "$BIN_LINK_DIR/genome-whisperer")"
 fi
 
@@ -369,19 +537,38 @@ echo
 echo "Installed versions:"
 list_versions
 
-cat <<EOF
+if [[ $MODULES -eq 1 ]]; then
+    cat <<EOF
+
+Done. genome-whisperer $VER is installed in $VER_DIR, as module genome-whisperer/$VER.
+
+Use it (new login shells see the module; in this shell run 'module use $PREFIX/modulefiles' first):
+  module avail genome-whisperer
+  module load genome-whisperer            # the default; or genome-whisperer/<version>
+In scripts and batch jobs:
+  source $MODULES_INIT && module load genome-whisperer/$VER
+
+Change the default or roll back:  sudo $0 --activate <version>
+List versions:                    $0 --list
+EOF
+else
+    cat <<EOF
 
 Done. genome-whisperer $VER is installed in $VER_DIR.
 
 Switch or roll back:  sudo $0 --activate <version>
 List versions:        $0 --list
+EOF
+fi
+
+cat <<EOF
 
 For GPU (--gpu) runs: users need docker access (--docker-users), every reference
 needs a classic BWA index (genome-whisperer PrepareFastaFile --aligner bwa-mem), and
 pulling the image now saves each user's first run a 7.5 GB download:
   sudo docker pull nvcr.io/nvidia/clara/clara-parabricks:4.8.0-1
 
-Not installed by this script (add to $PREFIX/deps and symlink into $BIN_LINK_DIR if needed):
+Not installed by this script (add to $PREFIX/deps, then link into $BIN_LINK_DIR or add to the module):
   pbmm2 / pbmarkdup  (PacBio long-read alignment)   MaSuRCA, MAC2.0  (GoPan)
 
 Users added to groups must log out and back in for it to take effect.

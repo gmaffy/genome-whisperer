@@ -149,8 +149,14 @@ sudo chgrp -R plennegy_research /opt/genome-whisperer/deps/snpEff
 sudo chmod -R g+rwX /opt/genome-whisperer/deps/snpEff
 sudo find /opt/genome-whisperer/deps/snpEff -type d -exec chmod g+s {} +
 sudo chmod 0755 /opt/genome-whisperer/deps/snpEff/scripts/snpEff
+# The stock launcher looks for snpEff.jar one folder above the path it was run
+# from, without following links, so through /usr/local/bin it would look for
+# /usr/local/snpEff.jar. Make it follow its own link:
+sudo sed -i '/^jardir=/{/readlink/!s|dirname "\$0"|dirname "$(readlink -f "$0")"|}' \
+  /opt/genome-whisperer/deps/snpEff/scripts/snpEff
 sudo ln -sfn /opt/genome-whisperer/deps/snpEff/scripts/snpEff /usr/local/bin/snpEff
 rm /tmp/snpEff.zip
+snpEff -version                         # should print e.g. "SnpEff 5.4c ..."
 ```
 
 If the download fails, the URL has probably moved again: download

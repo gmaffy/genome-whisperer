@@ -44,6 +44,10 @@ installs every dependency and puts each build in its own version directory, with
 ```
 
 Updating or rolling back is one link change; earlier versions stay runnable by full path.
+
+Prefer `module load genome-whisperer`? [`step-by-step-gw-module_install.md`](step-by-step-gw-module_install.md)
+installs the same layout as Environment Modules instead: one module per version, nothing
+in `/usr/local/bin`, and snpEff, GATK and GLnexus on the PATH only while the module is loaded.
 `scripts/install-shared.sh` does the whole install in one go:
 
 ```bash
@@ -54,7 +58,9 @@ sudo scripts/install-shared.sh --activate <version> # switch or roll back
 ```
 
 Add `--no-activate` to install a version without switching to it, `--with-glnexus`
-for GLnexus, and `--docker-users u1,u2` for GPU/DeepVariant users. See `--help`.
+for GLnexus, and `--docker-users u1,u2` for GPU/DeepVariant users. Add `--modules` to
+install as Environment Modules instead (GATK 4.7.0.0 on the default Java; `--activate`
+then sets the module default). Later runs detect the mode by themselves. See `--help`.
 
 ### External tools
 
