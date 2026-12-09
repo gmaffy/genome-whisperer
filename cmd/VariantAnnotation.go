@@ -6,7 +6,6 @@ package cmd
 import (
 	"fmt"
 	"os"
-	"strings"
 
 	"github.com/gmaffy/genome-whisperer/annotation"
 	"github.com/gmaffy/genome-whisperer/utils"
@@ -23,8 +22,16 @@ var VariantAnnotationCmd = &cobra.Command{
 Writes two super VCF tables for each input VCF, every time:
     <stem>.snpEff_EFF_SUPER_VCF.tsv          genotypes (<sample>.GT)
     <stem>.bsaseq.snpEff_EFF_SUPER_VCF.tsv   genotypes plus <sample>.AD, .DP and .GQ
-snpEff runs once; the BSA-seq table is read back from its annotated VCF.`,
-	Example: `  genome-whisperer VariantAnnotation -V joint.filtered.vcf.gz --database squash_v1.1 \
+snpEff runs once; the BSA-seq table is read back from its annotated VCF.
+
+With --genomes-dir, --species and --ref-version, the snpEff database (built
+when it is not yet), the gene descriptions and the PRG hits are found in the
+genome directory; flags given still win.`,
+	Example: `  # Database, PRG hits and descriptions from the genome directory
+  genome-whisperer VariantAnnotation -V joint.filtered.vcf.gz --genomes-dir /genomes \
+      --species squash --ref-version v1.1
+
+  genome-whisperer VariantAnnotation -V joint.filtered.vcf.gz --database squash_v1.1 \
       --prg SQUASHV1.1_PRG_TOP_HITS.txt
 
   # Several VCFs, with gene descriptions
@@ -35,14 +42,6 @@ snpEff runs once; the BSA-seq table is read back from its annotated VCF.`,
 		if err != nil {
 			return err
 		}
-		db, err := cmd.Flags().GetString("database")
-		if err != nil {
-			return err
-		}
-		db = strings.TrimSpace(db)
-		if db == "" {
-			return fmt.Errorf("a snpEff database is required: pass --database")
-		}
 		if len(vcfs) == 0 {
 			return fmt.Errorf("provide at least one VCF file with --variant")
 		}
@@ -52,11 +51,15 @@ snpEff runs once; the BSA-seq table is read back from its annotated VCF.`,
 			}
 		}
 
-		desc, err := cmd.Flags().GetString("gene-description-tsv")
+		species, err := cmd.Flags().GetString("species")
 		if err != nil {
 			return err
 		}
-		prg, err := cmd.Flags().GetString("prg")
+		refVer, err := cmd.Flags().GetString("ref-version")
+		if err != nil {
+			return err
+		}
+		ann, err := resolveAnnotationInputs(cmd, species, refVer, true)
 		if err != nil {
 			return err
 		}
@@ -70,7 +73,10 @@ snpEff runs once; the BSA-seq table is read back from its annotated VCF.`,
 			return fmt.Errorf("dependency check failed: %w", depErr)
 		}
 
-		inputs, err := annotation.PrepareSuperVcfInputs(db, desc, prg)
+		if err := ann.ensureDB(); err != nil {
+			return err
+		}
+		inputs, err := annotation.PrepareSuperVcfInputs(ann.db, ann.desc, ann.prg)
 		if err != nil {
 			return fmt.Errorf("annotation preflight failed: %w", err)
 		}

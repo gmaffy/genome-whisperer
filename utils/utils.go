@@ -556,33 +556,7 @@ func GetValidGenomesFromDisk(genomesDir string) (map[string][]GenomeRef, error) 
 				continue
 			}
 
-			entries, err := os.ReadDir(assemblyDir)
-			if err != nil {
-				continue
-			}
-
-			var fastaPath, gzFastaPath, dictPath string
-			for _, f := range entries {
-				if f.IsDir() {
-					continue
-				}
-				name := f.Name()
-				switch {
-				case IsBgzippedFasta(name):
-					gzFastaPath = filepath.Join(assemblyDir, name)
-				case IsFasta(name):
-					fastaPath = filepath.Join(assemblyDir, name)
-				case strings.HasSuffix(name, ".dict"):
-					dictPath = filepath.Join(assemblyDir, name)
-				}
-			}
-
-			// An assembly directory holding both forms is used uncompressed:
-			// GATK's recalibration tools refuse a block-compressed reference,
-			// and ReadDir order alone would pick whichever name sorts last.
-			if fastaPath == "" {
-				fastaPath = gzFastaPath
-			}
+			fastaPath, dictPath := assemblyFiles(assemblyDir)
 
 			if fastaPath != "" && dictPath != "" {
 				result[spKey] = append(result[spKey], GenomeRef{

@@ -15,7 +15,10 @@ import (
 var AddPrgCmd = &cobra.Command{
 	Use:   "AddPrg",
 	Short: "Adds protein hits stats  to the PRG",
-	Long:  `Takes blast output and adds protein hits stats to the PRG`,
+	Long: `Takes blast output and adds protein hits stats to the PRG.
+
+With --genomes-dir, --species and --ref-version the PRG hits file is the
+genome's <SPECIES><REF-VERSION>_PRG_TOP_HITS.txt; --prg still wins.`,
 	Example: `  # Add PRG hit columns (PercIdent, MATCH_LEN/QLEN, Eval) to a snpEff table
   genome-whisperer AddPrg -V joint.snpEff_EFF.tsv --prg SQUASHV1.1_PRG_TOP_HITS.txt`,
 	RunE: func(cmd *cobra.Command, args []string) error {
@@ -36,8 +39,23 @@ var AddPrgCmd = &cobra.Command{
 		if bErr != nil {
 			return fmt.Errorf("reading bsaseq: %w", bErr)
 		}
+		species, sErr := cmd.Flags().GetString("species")
+		if sErr != nil {
+			return sErr
+		}
+		refVer, sErr := cmd.Flags().GetString("ref-version")
+		if sErr != nil {
+			return sErr
+		}
+		g, sErr := genomeFiles(cmd, species, refVer)
+		if sErr != nil {
+			return sErr
+		}
+		if g != nil {
+			prgFile = pickFile(prgFile, g.PRG, "PRG hits")
+		}
 		if prgFile == "" {
-			return fmt.Errorf("provide a PRG blast file with --prg. Create one with: genome-whisperer GetProtPrgTopHits")
+			return fmt.Errorf("provide a PRG blast file with --prg, or --genomes-dir with --species and --ref-version. Create one with: genome-whisperer GetProtPrgTopHits")
 		}
 		if _, err := os.Stat(prgFile); err != nil {
 			return fmt.Errorf("PRG blast file %s is not readable: %w", prgFile, err)

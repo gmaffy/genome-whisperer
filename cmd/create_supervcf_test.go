@@ -269,3 +269,87 @@ func TestParseCreateSuperVcfFlagsStage0Validation(t *testing.T) {
 		}
 	})
 }
+
+// writeGenome lays out <root>/squash/v1.1 with a reference and the given
+// annotation files, and returns root.
+func writeGenome(t *testing.T, annotationFiles ...string) string {
+	t.Helper()
+	root := t.TempDir()
+	g := filepath.Join(root, "squash", "v1.1")
+	for _, f := range append([]string{"assembly/ref.fa", "assembly/ref.dict"}, prefixAll("annotation/", annotationFiles)...) {
+		p := filepath.Join(g, f)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(">c\nA\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return root
+}
+
+func prefixAll(prefix string, names []string) []string {
+	out := make([]string, len(names))
+	for i, n := range names {
+		out[i] = prefix + n
+	}
+	return out
+}
+
+func TestCreateSuperVcfFindsAnnotationInputs(t *testing.T) {
+	t.Run("database, descriptions and PRG hits from --genomes-dir", func(t *testing.T) {
+		root := writeGenome(t, "squash_v1.1_gene_descriptions.txt", "SQUASHV1.1_PRG_TOP_HITS.txt")
+		rc, err := parseSuperVcfArgs(t, "--genomes-dir", root, "--species", "Squash", "--ref-version", "V1.1", "--skip-verification")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ann := filepath.Join(root, "squash", "v1.1", "annotation")
+		if rc.ann.db != "squashv1.1" {
+			t.Errorf("db = %q, want squashv1.1", rc.ann.db)
+		}
+		if rc.ann.buildFrom == nil {
+			t.Error("a looked-up database should be built when missing")
+		}
+		if rc.ann.desc != filepath.Join(ann, "squash_v1.1_gene_descriptions.txt") {
+			t.Errorf("desc = %q", rc.ann.desc)
+		}
+		if rc.ann.prg != filepath.Join(ann, "SQUASHV1.1_PRG_TOP_HITS.txt") {
+			t.Errorf("prg = %q", rc.ann.prg)
+		}
+	})
+
+	t.Run("flags given win, and a given database is never built", func(t *testing.T) {
+		root := writeGenome(t, "squash_v1.1_gene_descriptions.txt", "SQUASHV1.1_PRG_TOP_HITS.txt")
+		rc, err := parseSuperVcfArgs(t, "--genomes-dir", root, "--species", "squash", "--ref-version", "v1.1",
+			"--database", "mydb", "--prg", "my_prg.txt", "--gene-description-tsv", "my_desc.txt", "--skip-verification")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rc.ann.db != "mydb" || rc.ann.prg != "my_prg.txt" || rc.ann.desc != "my_desc.txt" || rc.ann.buildFrom != nil {
+			t.Errorf("flags should win: %+v", rc.ann)
+		}
+	})
+
+	t.Run("missing PRG and descriptions are skipped", func(t *testing.T) {
+		root := writeGenome(t)
+		rc, err := parseSuperVcfArgs(t, "--genomes-dir", root, "--species", "squash", "--ref-version", "v1.1", "--skip-verification")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rc.ann.prg != "" || rc.ann.desc != "" || rc.ann.db != "squashv1.1" {
+			t.Errorf("got %+v", rc.ann)
+		}
+	})
+
+	t.Run("building needs the standard GFF3, CDS and protein", func(t *testing.T) {
+		root := writeGenome(t, "squash_v1.1_genes.gff3.gz")
+		rc, err := parseSuperVcfArgs(t, "--genomes-dir", root, "--species", "squash", "--ref-version", "v1.1", "--skip-verification")
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = rc.ann.ensureDB()
+		if err == nil || !strings.Contains(err.Error(), "squash_v1.1_cds.fasta.gz") || !strings.Contains(err.Error(), "squash_v1.1_protein.fasta.gz") {
+			t.Errorf("ensureDB error = %v, want it to name the missing CDS and protein", err)
+		}
+	})
+}

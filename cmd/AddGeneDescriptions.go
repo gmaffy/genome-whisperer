@@ -16,7 +16,10 @@ import (
 var AddGeneDescriptionsCmd = &cobra.Command{
 	Use:   "AddGeneDescriptions",
 	Short: "Add gene descriptions to a VCF or snpEff table",
-	Long:  `Add functional gene descriptions to a VCF or snpEff table using a tab-separated file (gene_id<TAB>description).`,
+	Long: `Add functional gene descriptions to a VCF or snpEff table using a tab-separated file (gene_id<TAB>description).
+
+With --genomes-dir, --species and --ref-version the file is the genome's
+<species>_<ref-version>_gene_descriptions.txt; --gene-description-tsv still wins.`,
 	Example: `  # Add a Description column to a snpEff table
   genome-whisperer AddGeneDescriptions -V joint.snpEff_EFF.tsv --gene-description-tsv desc.tsv`,
 	RunE: func(cmd *cobra.Command, args []string) error {
@@ -32,8 +35,23 @@ var AddGeneDescriptionsCmd = &cobra.Command{
 		if err != nil {
 			return fmt.Errorf("reading bsaseq: %w", err)
 		}
+		species, err := cmd.Flags().GetString("species")
+		if err != nil {
+			return err
+		}
+		refVer, err := cmd.Flags().GetString("ref-version")
+		if err != nil {
+			return err
+		}
+		g, err := genomeFiles(cmd, species, refVer)
+		if err != nil {
+			return err
+		}
+		if g != nil {
+			descFile = pickFile(descFile, g.GeneDesc, "gene descriptions")
+		}
 		if descFile == "" {
-			return fmt.Errorf("provide a gene description TSV with --gene-description-tsv")
+			return fmt.Errorf("provide a gene description TSV with --gene-description-tsv, or --genomes-dir with --species and --ref-version")
 		}
 		if _, err := os.Stat(descFile); err != nil {
 			return fmt.Errorf("gene description file %s is not readable: %w", descFile, err)

@@ -18,7 +18,10 @@ var MarkerDesignPipelineCmd = &cobra.Command{
 	Long: `For every QTL (± --flank-size) in --qtls: slice the super VCF table, name sites from
 the marker DB, simplify genotypes to one-letter codes, keep sites where resistant and
 susceptible lines differ (RES_NOT_SUS, SUS_NOT_RES), and add 50 bp flanks wobbled with
-every variant in --gvcf. Writes per-QTL TSV and coloured Excel files to --out-dir.`,
+every variant in --gvcf. Writes per-QTL TSV and coloured Excel files to --out-dir.
+
+With --genomes-dir, --species and --ref-version the reference comes from the
+genome directory; --reference still wins.`,
 	Example: `  genome-whisperer MarkerDesignPipeline -V cohort_SUPER_VCF.tsv --qtls qtls.xlsx \
       --res-lines R1,R2 --sus-lines S1,S2 --gvcf joint.vcf.gz --marker-db markers.xlsx \
       --crop Cmos --trait pc --reference genome.fa -o markers`,
@@ -36,8 +39,18 @@ every variant in --gvcf. Writes per-QTL TSV and coloured Excel files to --out-di
 		outDir, _ := cmd.Flags().GetString("out-dir")
 		threads, _ := cmd.Flags().GetInt("threads")
 
+		species, _ := cmd.Flags().GetString("species")
+		refVer, _ := cmd.Flags().GetString("ref-version")
+		g, err := genomeFiles(cmd, species, refVer)
+		if err != nil {
+			fmt.Printf("Error: %v\n", err)
+			return
+		}
+		if g != nil {
+			reference = pickFile(reference, g.Reference, "reference")
+		}
 		if reference == "" {
-			fmt.Println("Error: --reference is required")
+			fmt.Println("Error: --reference is required, or --genomes-dir with --species and --ref-version")
 			cmd.Help()
 			return
 		}
@@ -45,7 +58,7 @@ every variant in --gvcf. Writes per-QTL TSV and coloured Excel files to --out-di
 			outDir = "."
 		}
 
-		err := markerdesign.MarkerDesignPipeline(superVcf, qtls, flankSize,
+		err = markerdesign.MarkerDesignPipeline(superVcf, qtls, flankSize,
 			strings.Split(resLinesStr, ","), strings.Split(susLinesStr, ","),
 			reference, gvcf, markerDb, crop, trait, outDir, threads)
 		if err != nil {

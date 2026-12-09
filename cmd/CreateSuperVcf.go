@@ -18,9 +18,7 @@ import (
 type superVcfRunConfig struct {
 	opts       variants.Options
 	snpEffOpts annotation.SnpEffOptions
-	db         string
-	desc       string
-	prg        string
+	ann        annotationInputs
 	deps       []string
 }
 
@@ -92,6 +90,9 @@ var CreateSuperVcfCmd = &cobra.Command{
         - Runs the full variant calling pipeline: gVCF creation, merging and hard filtering
         - Annotates the final VCF with snpEff (standard VCF ANN, parallelized across chromosomes when --threads > 1)
         - Adds gene descriptions (--gene-description-tsv) and PRG BLAST hits (--prg) when given
+        - With --genomes-dir, finds the reference, the snpEff database (building it
+          from the genome's standard GFF3, CDS and protein when it is not built),
+          the gene descriptions and the PRG hits itself; flags given still win
         - Writes two super VCF tables beside the final VCF, every time:
             <stem>.snpEff_EFF_SUPER_VCF.tsv          genotypes (<sample>.GT)
             <stem>.bsaseq.snpEff_EFF_SUPER_VCF.tsv   genotypes plus <sample>.AD, .DP and .GQ
@@ -102,8 +103,9 @@ var CreateSuperVcfCmd = &cobra.Command{
 Hard filtering uses the default thresholds for the chosen caller (with optional
 --light-filtering or --min-gq). Use VariantCalling followed by VariantAnnotation
 if you need to tune individual SNP/INDEL annotation cutoffs.`,
-	Example: `  genome-whisperer CreateSuperVcf --data-dir /data --species squash --ref-version v1.1 \
-      --genomes-dir /genomes --database squash_v1.1 --prg SQUASHV1.1_PRG_TOP_HITS.txt
+	Example: `  # Standard data directory: reference, database, PRG hits and descriptions from --genomes-dir
+  genome-whisperer CreateSuperVcf --data-dir /data --species squash --ref-version v1.1 \
+      --genomes-dir /genomes
 
   # With gene descriptions, from a config file
   genome-whisperer CreateSuperVcf --config config.txt --species squash --ref-version v1.1 \
@@ -121,10 +123,14 @@ if you need to tune individual SNP/INDEL annotation cutoffs.`,
 			return fmt.Errorf("dependency check failed: %w", depErr)
 		}
 
-		// Validate and preload annotation inputs up front so a missing/unbuilt
-		// --database or malformed --prg / --gene-description-tsv fails immediately
-		// rather than after variant calling, and does not get re-parsed later.
-		annInputs, err := annotation.PrepareSuperVcfInputs(rc.db, rc.desc, rc.prg)
+		// Build the snpEff database first when it came from --genomes-dir and is
+		// not built yet, then validate and preload the annotation inputs, so a
+		// missing database or a malformed --prg / --gene-description-tsv fails
+		// immediately rather than after variant calling.
+		if err := rc.ann.ensureDB(); err != nil {
+			return err
+		}
+		annInputs, err := annotation.PrepareSuperVcfInputs(rc.ann.db, rc.ann.desc, rc.ann.prg)
 		if err != nil {
 			return fmt.Errorf("annotation preflight failed: %w", err)
 		}
@@ -165,25 +171,12 @@ func parseCreateSuperVcfFlags(cmd *cobra.Command) (superVcfRunConfig, error) {
 	}
 
 	flags := cmd.Flags()
-	db, err := flags.GetString("database")
+	ann, err := resolveAnnotationInputs(cmd, opts.Species, opts.RefVer, true)
 	if err != nil {
 		return superVcfRunConfig{}, err
-	}
-	db = strings.TrimSpace(db)
-	if db == "" {
-		return superVcfRunConfig{}, fmt.Errorf("a snpEff database is required: pass --database")
 	}
 
 	snpOpts, err := snpEffOptions(cmd)
-	if err != nil {
-		return superVcfRunConfig{}, err
-	}
-
-	desc, err := flags.GetString("gene-description-tsv")
-	if err != nil {
-		return superVcfRunConfig{}, err
-	}
-	prg, err := flags.GetString("prg")
 	if err != nil {
 		return superVcfRunConfig{}, err
 	}
@@ -220,9 +213,7 @@ func parseCreateSuperVcfFlags(cmd *cobra.Command) (superVcfRunConfig, error) {
 	return superVcfRunConfig{
 		opts:       opts,
 		snpEffOpts: snpOpts,
-		db:         db,
-		desc:       desc,
-		prg:        prg,
+		ann:        ann,
 		deps:       deps,
 	}, nil
 }

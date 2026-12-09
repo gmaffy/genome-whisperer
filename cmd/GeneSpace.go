@@ -26,11 +26,19 @@ Each gene is scored on two independent axes and given a tier:
 
 Input is a superVCF table (from CreateSuperVcf / VariantAnnotation or GoBSAseq).
 Output is GeneSpace_<chrom>_<start>-<stop>.xlsx (GeneSpace, Concordant Variants,
-and Legend sheets) plus GeneSpace_<chrom>_<start>-<stop>.tsv in --out-dir.`,
+and Legend sheets) plus GeneSpace_<chrom>_<start>-<stop>.tsv in --out-dir.
+
+With --genomes-dir, --species and --ref-version the GFF3, gene descriptions and
+PRG hits are the genome's standard files; flags given still win.`,
 	Example: `  genome-whisperer GeneSpace --gff genes.gff3 -V cohort_SUPER_VCF.tsv \
     --chrom Chr04 --start 1200000 --stop 2400000 \
     --res-lines R1,R2,R3 --sus-lines S1,S2 \
-    --prg SPECIES_PRG_TOP_HITS.txt --gene-description-tsv desc.tsv -o genespace`,
+    --prg SPECIES_PRG_TOP_HITS.txt --gene-description-tsv desc.tsv -o genespace
+
+  # GFF3, PRG hits and descriptions from the genome directory
+  genome-whisperer GeneSpace -V cohort_SUPER_VCF.tsv --genomes-dir /genomes \
+    --species squash --ref-version v1.1 --chrom Chr04 --start 1200000 --stop 2400000 \
+    --res-lines R1,R2,R3 --sus-lines S1,S2 -o genespace`,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		gff, _ := cmd.Flags().GetString("gff")
 		resLinesStr, _ := cmd.Flags().GetString("res-lines")
@@ -49,11 +57,22 @@ and Legend sheets) plus GeneSpace_<chrom>_<start>-<stop>.tsv in --out-dir.`,
 		opts.ResLines = strings.Split(resLinesStr, ",")
 		opts.SusLines = strings.Split(susLinesStr, ",")
 
-		if gff == "" {
-			return fmt.Errorf("--gff is required")
+		species, _ := cmd.Flags().GetString("species")
+		refVer, _ := cmd.Flags().GetString("ref-version")
+		g, err := genomeFiles(cmd, species, refVer)
+		if err != nil {
+			return err
+		}
+		if g != nil {
+			opts.GFF = pickFile(opts.GFF, g.GFF, "GFF3")
+			opts.DescFile = pickFile(opts.DescFile, g.GeneDesc, "gene descriptions")
+			opts.PrgFile = pickFile(opts.PrgFile, g.PRG, "PRG hits")
+		}
+		if opts.GFF == "" {
+			return fmt.Errorf("--gff is required, or --genomes-dir with --species and --ref-version")
 		}
 		cmd.SilenceUsage = true
-		_, _, err := genespace.GeneSpace(opts)
+		_, _, err = genespace.GeneSpace(opts)
 		return err
 	},
 }

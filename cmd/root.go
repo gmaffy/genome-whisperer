@@ -132,5 +132,4 @@ func init() {
 	pf.String("gene-description-tsv", "", "Gene description TSV (gene_id, gene_description)")
 	pf.String("prg", "", "PRG BLAST results file")
 	pf.String("protein", "", "Path to the protein FASTA")
-	pf.String("annotation-version", "", "Reference annotation version")
 }

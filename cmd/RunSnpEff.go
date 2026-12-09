@@ -6,7 +6,6 @@ package cmd
 import (
 	"fmt"
 	"os"
-	"strings"
 
 	"github.com/gmaffy/genome-whisperer/annotation"
 	"github.com/gmaffy/genome-whisperer/utils"
@@ -18,8 +17,15 @@ import (
 var RunSnpEffCmd = &cobra.Command{
 	Use:   "RunSnpEff",
 	Short: "Annotation of variants using snpEff",
-	Long:  `Annotation of variants using snpEff. Outputs an indexed BGZF VCF and a split annotation TSV.`,
+	Long: `Annotation of variants using snpEff. Outputs an indexed BGZF VCF and a split annotation TSV.
+
+With --genomes-dir, --species and --ref-version the snpEff database is
+<species><ref-version>, built from the genome's standard files when it is not
+built yet; --database still wins.`,
 	Example: `  genome-whisperer RunSnpEff -V joint.vcf.gz --database squash_v1.1
+
+  # Database from the genome directory
+  genome-whisperer RunSnpEff -V joint.vcf.gz --genomes-dir /genomes --species squash --ref-version v1.1
 
   # Keep AD/DP/GQ columns for BSA-seq
   genome-whisperer RunSnpEff -V joint.vcf.gz --database squash_v1.1 --bsaseq`,
@@ -28,13 +34,17 @@ var RunSnpEffCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
-		db, err := cmd.Flags().GetString("database")
+		species, err := cmd.Flags().GetString("species")
 		if err != nil {
 			return err
 		}
-		db = strings.TrimSpace(db)
-		if db == "" {
-			return fmt.Errorf("a snpEff database is required: pass --database")
+		refVer, err := cmd.Flags().GetString("ref-version")
+		if err != nil {
+			return err
+		}
+		ann, err := resolveAnnotationInputs(cmd, species, refVer, false)
+		if err != nil {
+			return err
 		}
 		if len(vcfs) == 0 {
 			return fmt.Errorf("provide at least one VCF file with --variant")
@@ -54,7 +64,10 @@ var RunSnpEffCmd = &cobra.Command{
 			return fmt.Errorf("dependency check failed: %w", depErr)
 		}
 
-		snpEffTsvFiles, snpEffVcfFiles, err := annotation.RunSnpEffWithOptions(vcfs, db, snpOpts)
+		if err := ann.ensureDB(); err != nil {
+			return err
+		}
+		snpEffTsvFiles, snpEffVcfFiles, err := annotation.RunSnpEffWithOptions(vcfs, ann.db, snpOpts)
 		if err != nil {
 			return err
 		}

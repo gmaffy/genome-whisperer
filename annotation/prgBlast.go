@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/fatih/color"
 	"github.com/gmaffy/genome-whisperer/utils"
 )
 
@@ -44,23 +45,26 @@ const (
 const DefaultPrgEvalue = "1e-9"
 
 type PrgBlastOptions struct {
-	Proteins          string // protein FASTA, blastp -query
-	PrgDb             string // blastp -db prefix
-	Species           string // with AnnotationVersion, names the output file
-	AnnotationVersion string
-	OutDir            string // default: the directory holding Proteins
-	Evalue            string // default DefaultPrgEvalue
-	Threads           int    // 0 omits -num_threads
-	MaxTargetSeqs     int    // 0 omits -max_target_seqs; see the note below
-	Verbose           bool
+	Proteins      string // protein FASTA, blastp -query
+	PrgDb         string // blastp -db prefix
+	Species       string // with RefVersion, names the output file
+	RefVersion    string
+	OutDir        string // default: the directory holding Proteins
+	Evalue        string // default DefaultPrgEvalue
+	Threads       int    // 0 omits -num_threads
+	MaxTargetSeqs int    // 0 omits -max_target_seqs; see the note below
+	Verbose       bool
+	// TranscriptGFF, when set, renames every protein to the name snpEff gives
+	// its transcript in this GFF3 before blasting, so the QseqIDs join with
+	// the snpEff database built from the same GFF3 (AddPrg joins on them).
+	TranscriptGFF string
 }
 
-// PrgTopHitsName is the output file name for a species and annotation version:
-// the two concatenated without a separator, upper-cased. The concatenation is
-// the convention the Python raw file already used (Maximav1.1.PRGblast.txt) and
-// the upper-casing matches the existing MOSCHATA_PRG_TOP_HITS.txt files.
-func PrgTopHitsName(species, annotationVersion string) string {
-	return strings.ToUpper(species+annotationVersion) + "_PRG_TOP_HITS.txt"
+// PrgTopHitsName is the output file name for a species and reference version:
+// the two concatenated without a separator, upper-cased. It is defined in utils
+// so the genome file lookup finds the file under the same name.
+func PrgTopHitsName(species, refVersion string) string {
+	return utils.PrgTopHitsName(species, refVersion)
 }
 
 // BlastProtsToPrgDb blasts a protein FASTA against the PRG database and writes
@@ -110,14 +114,32 @@ func BlastProtsToPrgDb(opts PrgBlastOptions) (string, error) {
 	if err := utils.EnsureWritableDir(outDir); err != nil {
 		return "", fmt.Errorf("output directory: %w", err)
 	}
-	outPath := filepath.Join(outDir, PrgTopHitsName(opts.Species, opts.AnnotationVersion))
+	outPath := filepath.Join(outDir, PrgTopHitsName(opts.Species, opts.RefVersion))
 
 	// blastp has no gzip support: handed a .gz it parses the compressed bytes as
 	// FASTA, writes "CFastaReader: ... doesn't look like plausible data" to
 	// stderr and exits 0 with no hits. Decompress to a temporary file first so a
 	// .gz protein FASTA behaves like every other .gz input the tool accepts.
 	queryPath := opts.Proteins
-	if strings.HasSuffix(queryPath, ".gz") {
+	if opts.TranscriptGFF != "" {
+		tmp, tErr := os.CreateTemp("", "gw-*-"+strings.TrimSuffix(filepath.Base(opts.Proteins), ".gz"))
+		if tErr != nil {
+			return "", fmt.Errorf("creating temp file for %s: %w", opts.Proteins, tErr)
+		}
+		tmp.Close()
+		defer os.Remove(tmp.Name())
+		records, unresolved, rErr := RenameToTranscriptIDs(opts.TranscriptGFF, opts.Proteins, tmp.Name())
+		if rErr != nil {
+			return "", fmt.Errorf("renaming %s to transcript IDs: %w", opts.Proteins, rErr)
+		}
+		utils.Printf("Named %d of %d proteins by their transcript ID in %s\n",
+			records-unresolved, records, opts.TranscriptGFF)
+		if unresolved > 0 {
+			color.Yellow("%d proteins match no transcript in %s and keep their own name: their hits will not join the snpEff annotation\n",
+				unresolved, opts.TranscriptGFF)
+		}
+		queryPath = tmp.Name()
+	} else if strings.HasSuffix(queryPath, ".gz") {
 		tmp, dErr := decompressToTemp(queryPath)
 		if dErr != nil {
 			return "", dErr

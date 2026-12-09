@@ -90,134 +90,89 @@ func (m multiCloser) Close() error {
 	return first
 }
 
-// transcriptIDs maps every name a GFF3 transcript is known by to its ID. The ID
-// is what snpEff uses as the transcript identifier, so it is what the CDS and
-// protein FASTA names have to agree with. GWH (CNCB Genome Warehouse) GFF3s
-// also carry the accession their FASTA files are named by in Accession=, so
-// that is mapped back to the ID as well.
-func transcriptIDs(gff string) (map[string]string, error) {
-	rc, err := openMaybeGz(gff)
-	if err != nil {
-		return nil, err
-	}
-	defer rc.Close()
-
-	ids := make(map[string]string)
-	sc := bufio.NewScanner(rc)
-	sc.Buffer(make([]byte, 0, 1024*1024), 16*1024*1024)
-	for sc.Scan() {
-		line := sc.Text()
-		if len(line) == 0 || line[0] == '#' {
-			continue
-		}
-		cols := strings.Split(line, "\t")
-		if len(cols) < 9 {
-			continue
-		}
-		switch cols[2] {
-		case "mRNA", "transcript":
-		default:
-			continue
-		}
-		var id, acc string
-		for _, attr := range strings.Split(cols[8], ";") {
-			attr = strings.TrimSpace(attr)
-			if v, ok := strings.CutPrefix(attr, "ID="); ok {
-				id = v
-			} else if v, ok := strings.CutPrefix(attr, "Accession="); ok {
-				acc = v
-			}
-		}
-		if id == "" {
-			continue
-		}
-		ids[id] = id
-		if _, taken := ids[acc]; acc != "" && !taken {
-			ids[acc] = id
-		}
-	}
-	return ids, sc.Err()
+// stageFasta copies a CDS or protein FASTA into the snpEff data directory,
+// renaming each record to snpEff's name for its transcript.
+//
+// snpEff matches CDS and protein records to transcripts by record name only,
+// so left alone every transcript of these sources fails its CDS and protein
+// check and the build aborts:
+//   - Phytozome: record Phvul.001G000400.1, GFF3 ID in an ID= key on the header
+//   - GWH: records named by accession, GFF3 ID in OriID=/OriTrascriptID=
+//   - Ensembl / ITAG: GFF3 IDs carry a transcript:/mRNA: prefix the records lack
+//   - NCBI: CDS records lcl|..._cds_XP_..., proteins XP_..., matched via protein_id
+//   - MaizeGDB: protein records _P001 for transcripts _T001
+//   - gene-named records (e.g. BolC01g000010.2J) for single-transcript genes
+//
+// A record whose name is already snpEff's name, or that resolves to nothing,
+// is copied unchanged.
+func stageFasta(src, dst string, aliases map[string]txAlias) (renamed int, err error) {
+	st, err := renameFasta(src, dst, aliases)
+	return st.renamed, err
 }
 
-// stageFasta copies a CDS or protein FASTA into the snpEff data directory,
-// reconciling its record names with the GFF3 transcript IDs.
-//
-// Phytozome ships GFF3 IDs like Phvul.001G000400.1.v2.1 but names the matching
-// FASTA record Phvul.001G000400.1, with the full ID only in an ID= key on the
-// header. GWH uses its own accessions in the GFF3 Accession= and as FASTA
-// record names, with the GFF3 ID in OriID= (CDS) or OriTrascriptID= (protein),
-// and names protein records by protein accession. snpEff matches on the record
-// name, so left alone every transcript fails its CDS and protein check and the
-// build aborts. When a record name is already a GFF3 ID this is a byte-for-byte
-// copy.
-func stageFasta(src, dst string, txIDs map[string]string) (renamed int, err error) {
+// fastaRenameStats counts what renameFasta did to a FASTA's records.
+type fastaRenameStats struct {
+	records    int // records read
+	renamed    int // records given a new name
+	unresolved int // records whose name matches no transcript and was left alone
+}
+
+// renameFasta is stageFasta with counts of every outcome.
+func renameFasta(src, dst string, aliases map[string]txAlias) (st fastaRenameStats, err error) {
 	rc, err := openMaybeGz(src)
 	if err != nil {
-		return 0, fmt.Errorf("opening %s: %w", src, err)
+		return st, fmt.Errorf("opening %s: %w", src, err)
 	}
 	defer rc.Close()
-
-	out, err := os.Create(dst)
+	bw, closeAll, err := createMaybeGz(dst)
 	if err != nil {
-		return 0, fmt.Errorf("creating %s: %w", dst, err)
+		return st, err
 	}
-	defer out.Close()
-
-	var w io.Writer = out
-	if strings.HasSuffix(dst, ".gz") {
-		zw := gzip.NewWriter(out)
-		defer zw.Close()
-		w = zw
-	}
-	bw := bufio.NewWriterSize(w, 1<<20)
 
 	sc := bufio.NewScanner(rc)
 	sc.Buffer(make([]byte, 0, 1024*1024), 16*1024*1024)
 	for sc.Scan() {
 		line := sc.Text()
-		if len(line) == 0 || line[0] != '>' {
-			if _, wErr := bw.WriteString(line + "\n"); wErr != nil {
-				return renamed, wErr
+		if len(line) > 0 && line[0] == '>' {
+			st.records++
+			if id, ok := headerTranscriptID(line[1:], aliases); ok {
+				line = ">" + id
+				st.renamed++
+			} else if name := firstField(line[1:]); aliases[name].name != name {
+				st.unresolved++
 			}
-			continue
-		}
-		if id, ok := headerTranscriptID(line[1:], txIDs); ok {
-			line = ">" + id
-			renamed++
 		}
 		if _, wErr := bw.WriteString(line + "\n"); wErr != nil {
-			return renamed, wErr
+			closeAll()
+			return st, wErr
 		}
 	}
 	if sErr := sc.Err(); sErr != nil {
-		return renamed, sErr
+		closeAll()
+		return st, sErr
 	}
-	return renamed, bw.Flush()
+	return st, closeAll()
 }
 
-// headerTranscriptID resolves a FASTA header to the GFF3 transcript ID it
-// belongs to. ok is false when the record name already is a GFF3 ID, or when
-// nothing in the header resolves, and the header is left alone either way.
-// The record name is tried first, then the value of each key=value field.
-func headerTranscriptID(header string, txIDs map[string]string) (id string, ok bool) {
-	fields := strings.Fields(header)
-	if len(fields) == 0 {
-		return "", false
+func firstField(s string) string {
+	if f := strings.Fields(s); len(f) > 0 {
+		return f[0]
 	}
-	if id, known := txIDs[fields[0]]; known {
-		if id == fields[0] {
-			return "", false
-		}
-		return id, true
+	return ""
+}
+
+// RenameToTranscriptIDs copies a CDS or protein FASTA to dst (gzipped when dst
+// ends in .gz) with every record renamed to the name snpEff gives its
+// transcript in gff, the same renaming CreateCustomDb does when it builds a
+// database. It returns the number of records, and of those left unrenamed
+// because no transcript in gff claims them.
+func RenameToTranscriptIDs(gff, src, dst string) (records, unresolved int, err error) {
+	idx, err := readGffIndex(gff)
+	if err != nil {
+		return 0, 0, fmt.Errorf("reading transcript IDs from %s: %w", gff, err)
 	}
-	for _, f := range fields[1:] {
-		if _, v, found := strings.Cut(f, "="); found {
-			if id, known := txIDs[v]; known {
-				return id, true
-			}
-		}
-	}
-	return "", false
+	st, err := renameFasta(src, dst, idx.txAliases)
+	return st.records, st.unresolved, err
 }
 
 func CreateCustomDb(ref, prot, cds, species, gff, version string) error {
@@ -281,60 +236,60 @@ func CreateCustomDb(ref, prot, cds, species, gff, version string) error {
 	// gene records and the gene_name attribute, which makes snpEff invent one
 	// synthetic gene per transcript named null.N and destroys gene-level
 	// identity in every downstream report.
-	var buildFmt string
+	var buildFmt, staged string
 	switch {
 	case strings.HasSuffix(gff, ".gff3.gz"), strings.HasSuffix(gff, ".gff.gz"):
-		buildFmt = "-gff3"
-		if cErr := CopyFile(gff, filepath.Join(dbDir, "genes.gff.gz")); cErr != nil {
-			return cErr
-		}
+		buildFmt, staged = "-gff3", "genes.gff.gz"
 	case strings.HasSuffix(gff, ".gff3"), strings.HasSuffix(gff, ".gff"):
-		buildFmt = "-gff3"
-		if cErr := CopyFile(gff, filepath.Join(dbDir, "genes.gff")); cErr != nil {
-			return cErr
-		}
+		buildFmt, staged = "-gff3", "genes.gff"
 	case strings.HasSuffix(gff, ".gtf.gz"):
-		buildFmt = "-gtf22"
-		if cErr := CopyFile(gff, filepath.Join(dbDir, "genes.gtf.gz")); cErr != nil {
-			return cErr
-		}
+		buildFmt, staged = "-gtf22", "genes.gtf.gz"
 	case strings.HasSuffix(gff, ".gtf"):
-		buildFmt = "-gtf22"
-		if cErr := CopyFile(gff, filepath.Join(dbDir, "genes.gtf")); cErr != nil {
-			return cErr
-		}
+		buildFmt, staged = "-gtf22", "genes.gtf"
 	default:
 		return fmt.Errorf("unrecognised annotation format %q: expected .gff3, .gff, .gtf (optionally .gz)", gff)
 	}
-	fmt.Printf("Copied %s -> %s (building with %s)\n\n", gff, dbDir, buildFmt)
+	staged = filepath.Join(dbDir, staged)
+
+	// GFF3: point Parent= at snpEff's names and learn every name a transcript
+	// goes by, so the CDS and protein records can be renamed to match.
+	var aliases map[string]txAlias
+	if buildFmt == "-gff3" {
+		idx, iErr := readGffIndex(gff)
+		if iErr != nil {
+			return fmt.Errorf("reading transcript IDs from %s: %w", gff, iErr)
+		}
+		aliases = idx.txAliases
+		fmt.Printf("Found %d transcripts in %s\n", idx.transcripts, gff)
+		rewritten, sErr := stageGff(gff, staged, idx)
+		if sErr != nil {
+			return fmt.Errorf("staging %s: %w", gff, sErr)
+		}
+		if rewritten > 0 {
+			fmt.Printf("Copied %s -> %s (Parent= rewritten to snpEff's gene_id/transcript_id names on %d lines)\n",
+				gff, staged, rewritten)
+		} else {
+			fmt.Printf("Copied %s -> %s\n", gff, staged)
+		}
+	} else if cErr := CopyFile(gff, staged); cErr != nil {
+		return cErr
+	} else {
+		fmt.Printf("Copied %s -> %s\n", gff, staged)
+	}
+	fmt.Printf("Building with %s\n\n", buildFmt)
 
 	// ------------------------- CDS and protein, ID-reconciled -------------------- //
-	var txIDs map[string]string
-	if buildFmt == "-gff3" {
-		txIDs, err = transcriptIDs(gff)
-		if err != nil {
-			return fmt.Errorf("reading transcript IDs from %s: %w", gff, err)
-		}
-		n := 0
-		for name, id := range txIDs {
-			if name == id {
-				n++
-			}
-		}
-		fmt.Printf("Found %d transcript IDs in %s\n", n, gff)
-	}
-
 	for _, f := range []struct{ src, name string }{{prot, "protein.fa"}, {cds, "cds.fa"}} {
 		dst := filepath.Join(dbDir, f.name)
 		if strings.HasSuffix(f.src, ".gz") {
 			dst += ".gz"
 		}
-		renamed, sErr := stageFasta(f.src, dst, txIDs)
+		renamed, sErr := stageFasta(f.src, dst, aliases)
 		if sErr != nil {
 			return fmt.Errorf("staging %s: %w", f.src, sErr)
 		}
 		if renamed > 0 {
-			fmt.Printf("Copied %s -> %s (%d records renamed to their GFF3 ID)\n", f.src, dst, renamed)
+			fmt.Printf("Copied %s -> %s (%d records renamed to their snpEff transcript name)\n", f.src, dst, renamed)
 		} else {
 			fmt.Printf("Copied %s -> %s\n", f.src, dst)
 		}
@@ -403,7 +358,7 @@ func CreateCustomDbFromConfig(configFile, species, version string) error {
 		return fmt.Errorf("please provide a species name with --species")
 	}
 	if version == "" {
-		return fmt.Errorf("please provide the annotation version with --annotation-version")
+		return fmt.Errorf("please provide the reference version with --ref-version")
 	}
 
 	return CreateCustomDb(cfg.Reference, cfg.Proteins, cfg.CDS, species, cfg.GFF, version)

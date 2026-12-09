@@ -1,4 +1,4 @@
-# genome-whisperer (v3.0.1)
+# genome-whisperer (v3.1.0)
 
 A command-line toolkit for plant genomics, written in Go. It takes sequencing reads
 to annotated variants, QTLs, ranked candidate genes and KASP/flanking markers, with
@@ -123,6 +123,9 @@ Most pipeline commands take their inputs in one of three ways:
    <data-dir>/<species>/<project>/<sample>/reference_genomes/<ref-version>/{gatk_gvcfs|dv_gvcfs}/
    <data-dir>/<species>/MERGED_VCFs/<ref-version>/<caller>_<merger>/
    ```
+   With `--genomes-dir`, the reference and the annotation inputs (snpEff database,
+   PRG hits, gene descriptions) are found in the genome directory: see
+   [Genome directory](#genome-directory).
 2. **Config file** (`--config config.txt`, template from `CreateTemplate`). Flags override config values.
    ```text
    OutputDir: <output directory>
@@ -142,7 +145,7 @@ Most pipeline commands take their inputs in one of three ways:
 | Flag | Default | Description |
 |---|---|---|
 | `-r, --reference` / `--ref-version` / `-s, --species` | | Reference FASTA, its version label, species |
-| `-g, --genomes-dir` | | Directory of prepared reference genomes |
+| `-g, --genomes-dir` | | Directory of prepared reference genomes; reference and annotation files are found there (see [Genome directory](#genome-directory)) |
 | `-c, --config` / `-d, --data-dir` | | Config file / data directory root |
 | `-b, --bam`, `-o, --out-dir`, `-l, --log` | | Inputs, output directory, run log |
 | `-t, --threads` | `4` | Threads per job |
@@ -156,8 +159,8 @@ Most pipeline commands take their inputs in one of three ways:
 | `--merge-jobs`, `--local-work-dir`, `--no-merging` | | Joint-genotyping concurrency, scratch dir, stop after gVCFs |
 | `--database`, `--canonical`, `--no-snpeff-stats`, `--up-down-stream-len` | | snpEff options |
 | `--bsaseq` | | `RunSnpEff`, `AddPrg`, `AddGeneDescriptions`: also export `AD`, `DP`, `GQ` columns |
-| `--gff`, `--protein`, `--annotation-version` | | Annotation inputs |
-| `--prg`, `--gene-description-tsv` | | PRG top-hits table, `gene_id<TAB>description` file |
+| `--gff`, `--protein` | | Annotation inputs (found in `--genomes-dir` when not given) |
+| `--prg`, `--gene-description-tsv` | | PRG top-hits table, `gene_id<TAB>description` file (found in `--genomes-dir` when not given) |
 | `--gatk-log-level` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR` |
 | `--quick`, `--skip-verification` | | Header-only input checks / no input checks |
 | `--gpu` and related | `off` | See [GPU acceleration](#gpu-acceleration-nvidia-parabricks) |
@@ -173,10 +176,50 @@ Most pipeline commands take their inputs in one of three ways:
 ```bash
 genome-whisperer PrepareFastaFile --reference genome.fa -t 16   # every installed aligner; --aligner X for one only
 genome-whisperer CreateSnpEffDB --reference genome.fa --gff genes.gff3 --protein proteins.fa \
-  --cds cds.fa --species squash --annotation-version v1.1
+  --cds cds.fa --species squash --ref-version v1.1
+# CDS/protein record names are matched to the GFF3 transcripts automatically
+# (Phytozome, GWH, Ensembl, NCBI, ITAG, MaizeGDB, gene-named records); sources are not modified.
 genome-whisperer GetProtPrgTopHits --protein proteins.fa --prg-db prgdb.fa \
-  --species squash --annotation-version v1.1 --threads 16      # → SQUASHV1.1_PRG_TOP_HITS.txt
+  --species squash --ref-version v1.1 --threads 16      # → SQUASHV1.1_PRG_TOP_HITS.txt
+
+# The same from the genome directory: inputs found, outputs written where the other commands look
+genome-whisperer CreateSnpEffDB --genomes-dir /genomes --species squash --ref-version v1.1
+genome-whisperer GetProtPrgTopHits --genomes-dir /genomes --species squash --ref-version v1.1 \
+  --prg-db prgdb.fa --threads 16
 ```
+
+### Genome directory
+
+With `--genomes-dir`, `--species` and `--ref-version`, every command finds the files
+it needs in the genome's directory (species and version match ignoring case):
+
+```
+<genomes-dir>/<species>/<version>/assembly/<reference>.fa[.gz] + .dict
+<genomes-dir>/<species>/<version>/annotation/<species>_<version>_genes.gff3.gz
+                                            /<species>_<version>_cds.fasta.gz
+                                            /<species>_<version>_protein.fasta.gz
+                                            /<species>_<version>_gene_descriptions.txt
+                                            /<SPECIES><VERSION>_PRG_TOP_HITS.txt
+```
+
+The GFF3, CDS and protein are written by `scripts/standardise-annotation.py`, the PRG
+file by `GetProtPrgTopHits`. Only these exact names are used. The snpEff database is
+`<species><version>` (e.g. `pepperCM334`), and is built from the genome's files the first
+time an annotation command needs it.
+
+| Command | Found in the genome directory |
+|---|---|
+| `CreateSuperVcf`, `VariantAnnotation` | snpEff database (built if missing), PRG hits, gene descriptions |
+| `RunSnpEff` | snpEff database (built if missing) |
+| `CreateSnpEffDB` | reference, GFF3, CDS, protein |
+| `GetProtPrgTopHits` | protein (renamed to snpEff's transcript IDs before BLAST); output to `annotation/` |
+| `AddPrg` / `AddGeneDescriptions` | PRG hits / gene descriptions |
+| `GeneSpace` | GFF3, PRG hits, gene descriptions |
+| `MarkerDesignPipeline`, `AlignReads`, `CreateGvcfs`, `VariantCalling`, `ScanAlignments` | reference |
+
+A file flag given on the command line (`--database`, `--prg`, `--gff`, …) always wins. A
+missing reference, GFF3, CDS or protein stops the run; missing PRG hits or gene
+descriptions are a warning, and those columns are left out.
 
 ### Align reads
 
@@ -212,12 +255,16 @@ genome-whisperer VariantCalling --data-dir /data --species squash --ref-version 
   --caller deepvariant --merger glnexus --model-type PACBIO
 
 # Calling and annotation in one go → <...>_SUPER_VCF.tsv
+# (snpEff database, PRG hits and gene descriptions from --genomes-dir)
 genome-whisperer CreateSuperVcf --data-dir /data --species squash --ref-version v1.1 \
-  --genomes-dir /genomes --database squash_v1.1 \
-  --prg SQUASHV1.1_PRG_TOP_HITS.txt --gene-description-tsv desc.tsv
+  --genomes-dir /genomes
 
 # Annotate an existing VCF
-genome-whisperer VariantAnnotation -V joint.filtered.vcf.gz --database squash_v1.1 \
+genome-whisperer VariantAnnotation -V joint.filtered.vcf.gz --genomes-dir /genomes \
+  --species squash --ref-version v1.1
+
+# ... or with every input given explicitly
+genome-whisperer VariantAnnotation -V joint.filtered.vcf.gz --database squashv1.1 \
   --prg SQUASHV1.1_PRG_TOP_HITS.txt --gene-description-tsv desc.tsv
 ```
 
