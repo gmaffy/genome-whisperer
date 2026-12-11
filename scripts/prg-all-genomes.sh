@@ -28,6 +28,7 @@
 #   PRG_DB [~/tools/prgdb/AllResistanceGenes.fasta]
 #   GENOMES_DIR [/data/genomes]   JOBS [8]   THREADS [16]
 #   EVALUE [1e-9]       LOG_DIR [~/prg-logs/<date-time>]   FORCE [0]
+#   ONLY [all]          space-separated <species>/<version> to limit the run to
 set -uo pipefail
 
 GENOMES_DIR=${GENOMES_DIR:-/data/genomes}
@@ -36,6 +37,7 @@ JOBS=${JOBS:-8}
 THREADS=${THREADS:-16}
 EVALUE=${EVALUE:-1e-9}
 FORCE=${FORCE:-0}
+ONLY=${ONLY:-}
 LOG_DIR=${LOG_DIR:-$HOME/prg-logs/$(date +%Y%m%d-%H%M%S)}
 DRY_RUN=0
 [[ ${1:-} == --dry-run ]] && DRY_RUN=1
@@ -51,9 +53,11 @@ cabbage/Ensemble                        Brassica_oleracea.BOL.pep.all.fa.gz     
 carrot/v3.0                             Dcarotasubsp_sativus_861_v3.0.protein.edited.fa               -       -
 melon/v4                                DHL92_pep_v4.fa.gz                                            -       -
 moschata/PKUMo                          GWHGICJ00000000.1.Protein.faa.gz                              oriid   -
+moschata/PKUMo_T2T                      moschata_PKUMo_T2T_protein.fasta.gz                           -       -
 moschata/v1                             Cmoschata_pep_v1.fa                                           -       -
 moschata/v2                             Cmoschata_Rifu_v2_pep.fa                                      -       -
 onion/DH066619                          proteins.fa                                                   -       -
+onion/DHW30006                          onion_DHW30006_protein.fasta.gz                               -       -
 pepo/C39                                Cpepo_C39_pep.fa                                              -       -
 pepo/v4.1                               Cpepo_pep_v4.1.fa                                             -       -
 pepo/Xu_22S29                           GWHHOJH00000000.1.Protein.faa.gz                              oriid   -
@@ -114,6 +118,7 @@ declare -a todo=()
 echo "PRG database: ${PRG_DB:-<not set>} | $JOBS genomes at a time, $THREADS blastp threads each"
 while read -r gv prot rule gff; do
     [[ -z $gv || $gv == \#* ]] && continue
+    [[ -n $ONLY && " $ONLY " != *" $gv "* ]] && continue
     a=$GENOMES_DIR/$gv/annotation
     out=$a/$(out_name "$gv")
     if [[ ! -f $a/$prot ]]; then

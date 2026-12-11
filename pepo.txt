@@ -1,0 +1,1075 @@
+po_2021_SQM097_LR_reference_genomes_c39_bams-2cb11ae1d6e9c58d:/scratch/gw/genome-whisperer/plennegy_data_pepo_2021_SQM097_LR_reference_genomes_c39_bams-2cb11ae1d6e9c58d --workdir /scratch/gw/genome-whisperer/p
+lennegy_data_pepo_2021_SQM097_LR_reference_genomes_c39_bams-2cb11ae1d6e9c58d nvcr.io/nvidia/clara/clara-parabricks:4.8.0-1 pbrun minimap2 --ref /data/genomes/pepo/C39/assembly/Cpepo_C39_genome.fa --in-fq /data
+/plennegy_data/pepo/2021/SQM097_LR/clean_reads/SQM097.fastq.gz --out-bam /data/plennegy_data/pepo/2021/SQM097_LR/reference_genomes/c39/bams/SQM097_LR.sorted.partial.bam --preset map-pbmm2 --read-group-sm SQM09
+7_LR --read-group-lb SQM097_LR_1 --read-group-pl PACBIO --read-group-id-prefix SQM097_LR --tmp-dir /scratch/gw/genome-whisperer/plennegy_data_pepo_2021_SQM097_LR_reference_genomes_c39_bams-2cb11ae1d6e9c58d --n
+um-gpus 1
+
+[SQM238_LR] Long reads are valid
+[SQM238_LR] minimap2 (long reads) on the GPU (Parabricks) ...
+[WHITAKER_LR] Long reads are valid
+[WHITAKER_LR] minimap2 (long reads) on the GPU (Parabricks) ...
+[238R_Pool2_LR] Long reads are valid
+[238R_Pool2_LR] minimap2 (long reads) on the GPU (Parabricks) ...
+[238R_Pool1_LR] Long reads are valid
+[238R_Pool1_LR] minimap2 (long reads) on the GPU (Parabricks) ...
+
+[GPU 0] docker run --rm --gpus "device=0" --user 1002:1003 -v /data/genomes/pepo/C39/assembly:/data/genomes/pepo/C39/assembly -v /data/plennegy_data/pepo/2021/SQM238_LR/clean_reads:/data/plennegy_data/pepo/202
+1/SQM238_LR/clean_reads -v /data/plennegy_data/pepo/2021/SQM238_LR/reference_genomes/c39/bams:/data/plennegy_data/pepo/2021/SQM238_LR/reference_genomes/c39/bams -v /scratch/gw/genome-whisperer/plennegy_data_pe
+po_2021_SQM238_LR_reference_genomes_c39_bams-363e245aa648cb2c:/scratch/gw/genome-whisperer/plennegy_data_pepo_2021_SQM238_LR_reference_genomes_c39_bams-363e245aa648cb2c --workdir /scratch/gw/genome-whisperer/p
+lennegy_data_pepo_2021_SQM238_LR_reference_genomes_c39_bams-363e245aa648cb2c nvcr.io/nvidia/clara/clara-parabricks:4.8.0-1 pbrun minimap2 --ref /data/genomes/pepo/C39/assembly/Cpepo_C39_genome.fa --in-fq /data
+/plennegy_data/pepo/2021/SQM238_LR/clean_reads/SQM238.fastq.gz --out-bam /data/plennegy_data/pepo/2021/SQM238_LR/reference_genomes/c39/bams/SQM238_LR.sorted.partial.bam --preset map-pbmm2 --read-group-sm SQM23
+8_LR --read-group-lb SQM238_LR_1 --read-group-pl PACBIO --read-group-id-prefix SQM238_LR --tmp-dir /scratch/gw/genome-whisperer/plennegy_data_pepo_2021_SQM238_LR_reference_genomes_c39_bams-363e245aa648cb2c --n
+um-gpus 1
+
+[SQM097_LR] Alignment done: /data/plennegy_data/pepo/2021/SQM097_LR/reference_genomes/c39/bams/SQM097_LR.sorted.bam
+[SQM097_LR] Marking duplicates: sorted.bam ’ rgmd.bam ...
+
+-------------------------------------------------------------------
+Running: gatk --java-options "-Xms2g -Xmx7g -Djava.io.tmpdir=/scratch/gw/genome-whisperer/plennegy_data_pepo_2021_SQM097_LR_reference_genomes_c39_bams-2cb11ae1d6e9c58d" MarkDuplicates -R /data/genomes/pepo/C39
+/assembly/Cpepo_C39_genome.fa -I /data/plennegy_data/pepo/2021/SQM097_LR/reference_genomes/c39/bams/SQM097_LR.sorted.bam -O /data/plennegy_data/pepo/2021/SQM097_LR/reference_genomes/c39/bams/SQM097_LR.RGMD.bam
+ -M /data/plennegy_data/pepo/2021/SQM097_LR/reference_genomes/c39/bams/SQM097_LR.RGMD.metrics.txt --TMP_DIR /scratch/gw/genome-whisperer/plennegy_data_pepo_2021_SQM097_LR_reference_genomes_c39_bams-2cb11ae1d6e
+9c58d --VERBOSITY INFO
+------------------------------------------------------------------
+
+[SQM097_LR] Duplicate marking done: /data/plennegy_data/pepo/2021/SQM097_LR/reference_genomes/c39/bams/SQM097_LR.RGMD.bam
+[SQM097_LR] Step 2/4: convert_rgmd_bam
+[SQM097_LR] Converting rgmd.bam ’ rgmd.cram ...
+
+-------------------------------------------------------------------
+Running: samtools view -@ 4 -T /data/genomes/pepo/C39/assembly/Cpepo_C39_genome.fa -C --output-fmt cram,version=3.0 -o /data/plennegy_data/pepo/2021/SQM097_LR/reference_genomes/c39/bams/SQM097_LR.RGMD.cram.par
+tial /data/plennegy_data/pepo/2021/SQM097_LR/reference_genomes/c39/bams/SQM097_LR.RGMD.bam ...
+------------------------------------------------------------------
+
+[SQM097_LR] rgmd.cram created: /data/plennegy_data/pepo/2021/SQM097_LR/reference_genomes/c39/bams/SQM097_LR.RGMD.cram
+[SQM097_LR] Step 3/4: index_rgmd_cram
+[SQM097_LR] Indexing rgmd.cram: /data/plennegy_data/pepo/2021/SQM097_LR/reference_genomes/c39/bams/SQM097_LR.RGMD.cram ...
+
+-------------------------------------------------------------------
+Running: samtools index -@ 4 -o /data/plennegy_data/pepo/2021/SQM097_LR/reference_genomes/c39/bams/SQM097_LR.RGMD.cram.crai.partial /data/plennegy_data/pepo/2021/SQM097_LR/reference_genomes/c39/bams/SQM097_LR.
+RGMD.cram
+------------------------------------------------------------------
+
+[SQM097_LR] rgmd.cram indexed successfully
+[SQM097_LR] Step 4/4: cleanup
+[SQM097_LR] Cleaning up intermediate files in /data/plennegy_data/pepo/2021/SQM097_LR/reference_genomes/c39/bams ...
+[SQM097_LR] Cleanup done
+[SQM097_LR] All steps complete ÿ
+[SQM097_LR] done
+
+[GPU 0] docker run --rm --gpus "device=0" --user 1002:1003 -v /data/genomes/pepo/C39/assembly:/data/genomes/pepo/C39/assembly -v /data/plennegy_data/pepo/2024/WHITAKER_LR/clean_reads:/data/plennegy_data/pepo/2
+024/WHITAKER_LR/clean_reads -v /data/plennegy_data/pepo/2024/WHITAKER_LR/reference_genomes/c39/bams:/data/plennegy_data/pepo/2024/WHITAKER_LR/reference_genomes/c39/bams -v /scratch/gw/genome-whisperer/ennegy_d
+ata_pepo_2024_WHITAKER_LR_reference_genomes_c39_bams-8cd864a31e5256a0:/scratch/gw/genome-whisperer/ennegy_data_pepo_2024_WHITAKER_LR_reference_genomes_c39_bams-8cd864a31e5256a0 --workdir /scratch/gw/genome-whi
+sperer/ennegy_data_pepo_2024_WHITAKER_LR_reference_genomes_c39_bams-8cd864a31e5256a0 nvcr.io/nvidia/clara/clara-parabricks:4.8.0-1 pbrun minimap2 --ref /data/genomes/pepo/C39/assembly/Cpepo_C39_genome.fa --in-
+fq /data/plennegy_data/pepo/2024/WHITAKER_LR/clean_reads/704-4-Whitaker.bc2060--bc2060.hifi_reads.fastq.gz --out-bam /data/plennegy_data/pepo/2024/WHITAKER_LR/reference_genomes/c39/bams/WHITAKER_LR.sorted.part
+ial.bam --preset map-pbmm2 --read-group-sm WHITAKER_LR --read-group-lb WHITAKER_LR_1 --read-group-pl PACBIO --read-group-id-prefix WHITAKER_LR --tmp-dir /scratch/gw/genome-whisperer/ennegy_data_pepo_2024_WHITA
+KER_LR_reference_genomes_c39_bams-8cd864a31e5256a0 --num-gpus 1
+
+[SQM238_LR] Alignment done: /data/plennegy_data/pepo/2021/SQM238_LR/reference_genomes/c39/bams/SQM238_LR.sorted.bam
+[SQM238_LR] Marking duplicates: sorted.bam ’ rgmd.bam ...
+
+-------------------------------------------------------------------
+Running: gatk --java-options "-Xms2g -Xmx7g -Djava.io.tmpdir=/scratch/gw/genome-whisperer/plennegy_data_pepo_2021_SQM238_LR_reference_genomes_c39_bams-363e245aa648cb2c" MarkDuplicates -R /data/genomes/pepo/C39
+/assembly/Cpepo_C39_genome.fa -I /data/plennegy_data/pepo/2021/SQM238_LR/reference_genomes/c39/bams/SQM238_LR.sorted.bam -O /data/plennegy_data/pepo/2021/SQM238_LR/reference_genomes/c39/bams/SQM238_LR.RGMD.bam
+ -M /data/plennegy_data/pepo/2021/SQM238_LR/reference_genomes/c39/bams/SQM238_LR.RGMD.metrics.txt --TMP_DIR /scratch/gw/genome-whisperer/plennegy_data_pepo_2021_SQM238_LR_reference_genomes_c39_bams-363e245aa64
+8cb2c --VERBOSITY INFO
+------------------------------------------------------------------
+
+[SQM238_LR] Duplicate marking done: /data/plennegy_data/pepo/2021/SQM238_LR/reference_genomes/c39/bams/SQM238_LR.RGMD.bam
+[SQM238_LR] Step 2/4: convert_rgmd_bam
+[SQM238_LR] Converting rgmd.bam ’ rgmd.cram ...
+
+-------------------------------------------------------------------
+Running: samtools view -@ 4 -T /data/genomes/pepo/C39/assembly/Cpepo_C39_genome.fa -C --output-fmt cram,version=3.0 -o /data/plennegy_data/pepo/2021/SQM238_LR/reference_genomes/c39/bams/SQM238_LR.RGMD.cram.par
+tial /data/plennegy_data/pepo/2021/SQM238_LR/reference_genomes/c39/bams/SQM238_LR.RGMD.bam ...
+------------------------------------------------------------------
+
+[SQM238_LR] rgmd.cram created: /data/plennegy_data/pepo/2021/SQM238_LR/reference_genomes/c39/bams/SQM238_LR.RGMD.cram
+[SQM238_LR] Step 3/4: index_rgmd_cram
+[SQM238_LR] Indexing rgmd.cram: /data/plennegy_data/pepo/2021/SQM238_LR/reference_genomes/c39/bams/SQM238_LR.RGMD.cram ...
+
+-------------------------------------------------------------------
+Running: samtools index -@ 4 -o /data/plennegy_data/pepo/2021/SQM238_LR/reference_genomes/c39/bams/SQM238_LR.RGMD.cram.crai.partial /data/plennegy_data/pepo/2021/SQM238_LR/reference_genomes/c39/bams/SQM238_LR.
+RGMD.cram
+------------------------------------------------------------------
+
+[SQM238_LR] rgmd.cram indexed successfully
+[SQM238_LR] Step 4/4: cleanup
+[SQM238_LR] Cleaning up intermediate files in /data/plennegy_data/pepo/2021/SQM238_LR/reference_genomes/c39/bams ...
+[SQM238_LR] Cleanup done
+[SQM238_LR] All steps complete ÿ
+[SQM238_LR] done
+
+[GPU 0] docker run --rm --gpus "device=0" --user 1002:1003 -v /data/genomes/pepo/C39/assembly:/data/genomes/pepo/C39/assembly -v /data/plennegy_data/pepo/2021/238R_Pool2_LR/clean_reads:/data/plennegy_data/pepo
+/2021/238R_Pool2_LR/clean_reads -v /data/plennegy_data/pepo/2021/238R_Pool2_LR/reference_genomes/c39/bams:/data/plennegy_data/pepo/2021/238R_Pool2_LR/reference_genomes/c39/bams -v /scratch/gw/genome-whisperer/
+negy_data_pepo_2021_238R_Pool2_LR_reference_genomes_c39_bams-a01ff84a46f4a82e:/scratch/gw/genome-whisperer/negy_data_pepo_2021_238R_Pool2_LR_reference_genomes_c39_bams-a01ff84a46f4a82e --workdir /scratch/gw/ge
+nome-whisperer/negy_data_pepo_2021_238R_Pool2_LR_reference_genomes_c39_bams-a01ff84a46f4a82e nvcr.io/nvidia/clara/clara-parabricks:4.8.0-1 pbrun minimap2 --ref /data/genomes/pepo/C39/assembly/Cpepo_C39_genome.
+fa --in-fq /data/plennegy_data/pepo/2021/238R_Pool2_LR/clean_reads/238R_Pool_2.fastq.gz --out-bam /data/plennegy_data/pepo/2021/238R_Pool2_LR/reference_genomes/c39/bams/238R_Pool2_LR.sorted.partial.bam --prese
+t map-pbmm2 --read-group-sm 238R_Pool2_LR --read-group-lb 238R_Pool2_LR_1 --read-group-pl PACBIO --read-group-id-prefix 238R_Pool2_LR --tmp-dir /scratch/gw/genome-whisperer/negy_data_pepo_2021_238R_Pool2_LR_re
+ference_genomes_c39_bams-a01ff84a46f4a82e --num-gpus 1
+
+[WHITAKER_LR] Alignment done: /data/plennegy_data/pepo/2024/WHITAKER_LR/reference_genomes/c39/bams/WHITAKER_LR.sorted.bam
+[WHITAKER_LR] Marking duplicates: sorted.bam ’ rgmd.bam ...
+
+-------------------------------------------------------------------
+Running: gatk --java-options "-Xms2g -Xmx7g -Djava.io.tmpdir=/scratch/gw/genome-whisperer/ennegy_data_pepo_2024_WHITAKER_LR_reference_genomes_c39_bams-8cd864a31e5256a0" MarkDuplicates -R /data/genomes/pepo/C39
+/assembly/Cpepo_C39_genome.fa -I /data/plennegy_data/pepo/2024/WHITAKER_LR/reference_genomes/c39/bams/WHITAKER_LR.sorted.bam -O /data/plennegy_data/pepo/2024/WHITAKER_LR/reference_genomes/c39/bams/WHITAKER_LR.
+RGMD.bam -M /data/plennegy_data/pepo/2024/WHITAKER_LR/reference_genomes/c39/bams/WHITAKER_LR.RGMD.metrics.txt --TMP_DIR /scratch/gw/genome-whisperer/ennegy_data_pepo_2024_WHITAKER_LR_reference_genomes_c39_bams
+-8cd864a31e5256a0 --VERBOSITY INFO
+------------------------------------------------------------------
+
+[WHITAKER_LR] Duplicate marking done: /data/plennegy_data/pepo/2024/WHITAKER_LR/reference_genomes/c39/bams/WHITAKER_LR.RGMD.bam
+[WHITAKER_LR] Step 2/4: convert_rgmd_bam
+[WHITAKER_LR] Converting rgmd.bam ’ rgmd.cram ...
+
+-------------------------------------------------------------------
+Running: samtools view -@ 4 -T /data/genomes/pepo/C39/assembly/Cpepo_C39_genome.fa -C --output-fmt cram,version=3.0 -o /data/plennegy_data/pepo/2024/WHITAKER_LR/reference_genomes/c39/bams/WHITAKER_LR.RGMD.cram
+.partial /data/plennegy_data/pepo/2024/WHITAKER_LR/reference_genomes/c39/bams/WHITAKER_LR.RGMD.bam ...
+------------------------------------------------------------------
+
+[WHITAKER_LR] rgmd.cram created: /data/plennegy_data/pepo/2024/WHITAKER_LR/reference_genomes/c39/bams/WHITAKER_LR.RGMD.cram
+[WHITAKER_LR] Step 3/4: index_rgmd_cram
+[WHITAKER_LR] Indexing rgmd.cram: /data/plennegy_data/pepo/2024/WHITAKER_LR/reference_genomes/c39/bams/WHITAKER_LR.RGMD.cram ...
+
+-------------------------------------------------------------------
+Running: samtools index -@ 4 -o /data/plennegy_data/pepo/2024/WHITAKER_LR/reference_genomes/c39/bams/WHITAKER_LR.RGMD.cram.crai.partial /data/plennegy_data/pepo/2024/WHITAKER_LR/reference_genomes/c39/bams/WHIT
+AKER_LR.RGMD.cram
+------------------------------------------------------------------
+
+[WHITAKER_LR] rgmd.cram indexed successfully
+[WHITAKER_LR] Step 4/4: cleanup
+[WHITAKER_LR] Cleaning up intermediate files in /data/plennegy_data/pepo/2024/WHITAKER_LR/reference_genomes/c39/bams ...
+[WHITAKER_LR] Cleanup done
+[WHITAKER_LR] All steps complete ÿ
+[WHITAKER_LR] done
+CMD error: exit status 255 ([PB Info 2026-Dec-10 08:44:58] ------------------------------------------------------------------------------
+[PB Info 2026-Dec-10 08:44:58] ||                 Parabricks accelerated Genomics Pipeline                 ||
+[PB Info 2026-Dec-10 08:44:58] ||                              Version 4.8.0-1                             ||
+[PB Info 2026-Dec-10 08:44:58] ||                                 minimap2                                 ||
+[PB Info 2026-Dec-10 08:44:58] ------------------------------------------------------------------------------
+[PB Info 2026-Dec-10 08:45:02] -------------------------------------
+[PB Info 2026-Dec-10 08:45:02] Elapsed-Minutes  Processed-Reads
+[PB Info 2026-Dec-10 08:45:02] -------------------------------------
+[PB Info 2026-Dec-10 08:45:02]       0.0                     0
+[PB Info 2026-Dec-10 08:45:08]       0.1                     0
+[PB Info 2026-Dec-10 08:45:14]       0.2                     0
+[PB Info 2026-Dec-10 08:45:20]       0.3                     0
+[PB Info 2026-Dec-10 08:45:26]       0.4                 29000
+[PB Info 2026-Dec-10 08:45:32]       0.5                 33000
+[PB Info 2026-Dec-10 08:45:38]       0.6                 51000
+[PB Info 2026-Dec-10 08:45:44]       0.7                 96000
+[PB Info 2026-Dec-10 08:45:50]       0.8                117000
+[PB Info 2026-Dec-10 08:45:56]       0.9                128000
+[PB Info 2026-Dec-10 08:46:02]       1.0                171000
+[PB Info 2026-Dec-10 08:46:08]       1.1                195000
+[PB Info 2026-Dec-10 08:46:14]       1.2                207000
+[PB Info 2026-Dec-10 08:46:20]       1.3                239000
+[PB Info 2026-Dec-10 08:46:26]       1.4                268000
+[PB Info 2026-Dec-10 08:46:32]       1.5                289000
+[PB Info 2026-Dec-10 08:46:38]       1.6                305000
+[PB Info 2026-Dec-10 08:46:44]       1.7                339000
+[PB Info 2026-Dec-10 08:46:50]       1.8                366000
+[PB Info 2026-Dec-10 08:46:56]       1.9                384000
+[PB Info 2026-Dec-10 08:47:02]       2.0                414000
+[PB Info 2026-Dec-10 08:47:08]       2.1                438000
+[PB Info 2026-Dec-10 08:47:14]       2.2                461000
+[PB Info 2026-Dec-10 08:47:20]       2.3                483000
+[PB Info 2026-Dec-10 08:47:26]       2.4                512000
+[PB Info 2026-Dec-10 08:47:32]       2.5                532000
+[PB Info 2026-Dec-10 08:47:38]       2.6                562000
+[PB Info 2026-Dec-10 08:47:44]       2.7                583000
+[PB Info 2026-Dec-10 08:47:50]       2.8                608000
+[PB Info 2026-Dec-10 08:47:56]       2.9                633000
+[PB Info 2026-Dec-10 08:48:02]       3.0                655000
+[PB Info 2026-Dec-10 08:48:08]       3.1                676000
+[PB Info 2026-Dec-10 08:48:14]       3.2                703000
+[PB Info 2026-Dec-10 08:48:20]       3.3                726000
+[PB Info 2026-Dec-10 08:48:26]       3.4                750000
+[PB Info 2026-Dec-10 08:48:32]       3.5                766000
+[PB Info 2026-Dec-10 08:48:38]       3.6                786000
+[PB Info 2026-Dec-10 08:48:44]       3.7                789000
+[PB Info 2026-Dec-10 08:48:50]       3.8                800000
+[PB Info 2026-Dec-10 08:48:56]       3.9                828000
+[PB Info 2026-Dec-10 08:49:02]       4.0                860000
+[PB Info 2026-Dec-10 08:49:08]       4.1                880000
+[PB Info 2026-Dec-10 08:49:14]       4.2                903000
+[PB Info 2026-Dec-10 08:49:20]       4.3                910000
+[PB Info 2026-Dec-10 08:49:26]       4.4                910000
+[PB Info 2026-Dec-10 08:49:32]       4.5                910000
+[PB Info 2026-Dec-10 08:49:38]       4.6                915000
+[PB Info 2026-Dec-10 08:49:44]       4.7                939000
+[PB Info 2026-Dec-10 08:49:50]       4.8                960000
+[PB Info 2026-Dec-10 08:49:56]       4.9                985000
+[PB Info 2026-Dec-10 08:50:02]       5.0               1011000
+[PB Info 2026-Dec-10 08:50:08]       5.1               1032000
+[PB Info 2026-Dec-10 08:50:14]       5.2               1044000
+[PB Info 2026-Dec-10 08:50:20]       5.3               1069000
+[PB Info 2026-Dec-10 08:50:26]       5.4               1086000
+[PB Info 2026-Dec-10 08:50:32]       5.5               1113000
+[PB Info 2026-Dec-10 08:50:38]       5.6               1132000
+[PB Info 2026-Dec-10 08:50:44]       5.7               1157000
+[PB Info 2026-Dec-10 08:50:50]       5.8               1172000
+[PB Info 2026-Dec-10 08:50:56]       5.9               1196000
+[PB Info 2026-Dec-10 08:51:02]       6.0               1206000
+[PB Info 2026-Dec-10 08:51:08]       6.1               1211000
+[PB Info 2026-Dec-10 08:51:14]       6.2               1217000
+[PB Info 2026-Dec-10 08:51:20]       6.3               1238000
+[PB Info 2026-Dec-10 08:51:26]       6.4               1252000
+[PB Info 2026-Dec-10 08:51:32]       6.5               1276000
+[PB Info 2026-Dec-10 08:51:38]       6.6               1295000
+[PB Info 2026-Dec-10 08:51:44]       6.7               1319000
+[PB Info 2026-Dec-10 08:51:50]       6.8               1330000
+[PB Info 2026-Dec-10 08:51:56]       6.9               1337000
+[PB Info 2026-Dec-10 08:52:02]       7.0               1352000)
+[238R_Pool2_LR] Alignment failed: minimap2 (long reads) on the GPU: docker: exit status 255: [PB Info 2026-Dec-10 08:44:58] ------------------------------------------------------------------------------
+[PB Info 2026-Dec-10 08:44:58] ||                 Parabricks accelerated Genomics Pipeline                 ||
+[PB Info 2026-Dec-10 08:44:58] ||                              Version 4.8.0-1                             ||
+[PB Info 2026-Dec-10 08:44:58] ||                                 minimap2                                 ||
+[PB Info 2026-Dec-10 08:44:58] ------------------------------------------------------------------------------
+[PB Info 2026-Dec-10 08:45:02] -------------------------------------
+[PB Info 2026-Dec-10 08:45:02] Elapsed-Minutes  Processed-Reads
+[PB Info 2026-Dec-10 08:45:02] -------------------------------------
+[PB Info 2026-Dec-10 08:45:02]       0.0                     0
+[PB Info 2026-Dec-10 08:45:08]       0.1                     0
+[PB Info 2026-Dec-10 08:45:14]       0.2                     0
+[PB Info 2026-Dec-10 08:45:20]       0.3                     0
+[PB Info 2026-Dec-10 08:45:26]       0.4                 29000
+[PB Info 2026-Dec-10 08:45:32]       0.5                 33000
+[PB Info 2026-Dec-10 08:45:38]       0.6                 51000
+[PB Info 2026-Dec-10 08:45:44]       0.7                 96000
+[PB Info 2026-Dec-10 08:45:50]       0.8                117000
+[PB Info 2026-Dec-10 08:45:56]       0.9                128000
+[PB Info 2026-Dec-10 08:46:02]       1.0                171000
+[PB Info 2026-Dec-10 08:46:08]       1.1                195000
+[PB Info 2026-Dec-10 08:46:14]       1.2                207000
+[PB Info 2026-Dec-10 08:46:20]       1.3                239000
+[PB Info 2026-Dec-10 08:46:26]       1.4                268000
+[PB Info 2026-Dec-10 08:46:32]       1.5                289000
+[PB Info 2026-Dec-10 08:46:38]       1.6                305000
+[PB Info 2026-Dec-10 08:46:44]       1.7                339000
+[PB Info 2026-Dec-10 08:46:50]       1.8                366000
+[PB Info 2026-Dec-10 08:46:56]       1.9                384000
+[PB Info 2026-Dec-10 08:47:02]       2.0                414000
+[PB Info 2026-Dec-10 08:47:08]       2.1                438000
+[PB Info 2026-Dec-10 08:47:14]       2.2                461000
+[PB Info 2026-Dec-10 08:47:20]       2.3                483000
+[PB Info 2026-Dec-10 08:47:26]       2.4                512000
+[PB Info 2026-Dec-10 08:47:32]       2.5                532000
+[PB Info 2026-Dec-10 08:47:38]       2.6                562000
+[PB Info 2026-Dec-10 08:47:44]       2.7                583000
+[PB Info 2026-Dec-10 08:47:50]       2.8                608000
+[PB Info 2026-Dec-10 08:47:56]       2.9                633000
+[PB Info 2026-Dec-10 08:48:02]       3.0                655000
+[PB Info 2026-Dec-10 08:48:08]       3.1                676000
+[PB Info 2026-Dec-10 08:48:14]       3.2                703000
+[PB Info 2026-Dec-10 08:48:20]       3.3                726000
+[PB Info 2026-Dec-10 08:48:26]       3.4                750000
+[PB Info 2026-Dec-10 08:48:32]       3.5                766000
+[PB Info 2026-Dec-10 08:48:38]       3.6                786000
+[PB Info 2026-Dec-10 08:48:44]       3.7                789000
+[PB Info 2026-Dec-10 08:48:50]       3.8                800000
+[PB Info 2026-Dec-10 08:48:56]       3.9                828000
+[PB Info 2026-Dec-10 08:49:02]       4.0                860000
+[PB Info 2026-Dec-10 08:49:08]       4.1                880000
+[PB Info 2026-Dec-10 08:49:14]       4.2                903000
+[PB Info 2026-Dec-10 08:49:20]       4.3                910000
+[PB Info 2026-Dec-10 08:49:26]       4.4                910000
+[PB Info 2026-Dec-10 08:49:32]       4.5                910000
+[PB Info 2026-Dec-10 08:49:38]       4.6                915000
+[PB Info 2026-Dec-10 08:49:44]       4.7                939000
+[PB Info 2026-Dec-10 08:49:50]       4.8                960000
+[PB Info 2026-Dec-10 08:49:56]       4.9                985000
+[PB Info 2026-Dec-10 08:50:02]       5.0               1011000
+[PB Info 2026-Dec-10 08:50:08]       5.1               1032000
+[PB Info 2026-Dec-10 08:50:14]       5.2               1044000
+[PB Info 2026-Dec-10 08:50:20]       5.3               1069000
+[PB Info 2026-Dec-10 08:50:26]       5.4               1086000
+[PB Info 2026-Dec-10 08:50:32]       5.5               1113000
+[PB Info 2026-Dec-10 08:50:38]       5.6               1132000
+[PB Info 2026-Dec-10 08:50:44]       5.7               1157000
+[PB Info 2026-Dec-10 08:50:50]       5.8               1172000
+[PB Info 2026-Dec-10 08:50:56]       5.9               1196000
+[PB Info 2026-Dec-10 08:51:02]       6.0               1206000
+[PB Info 2026-Dec-10 08:51:08]       6.1               1211000
+[PB Info 2026-Dec-10 08:51:14]       6.2               1217000
+[PB Info 2026-Dec-10 08:51:20]       6.3               1238000
+[PB Info 2026-Dec-10 08:51:26]       6.4               1252000
+[PB Info 2026-Dec-10 08:51:32]       6.5               1276000
+[PB Info 2026-Dec-10 08:51:38]       6.6               1295000
+[PB Info 2026-Dec-10 08:51:44]       6.7               1319000
+[PB Info 2026-Dec-10 08:51:50]       6.8               1330000
+[PB Info 2026-Dec-10 08:51:56]       6.9               1337000
+[PB Info 2026-Dec-10 08:52:02]       7.0               1352000
+[238R_Pool2_LR] failed: minimap2 (long reads) on the GPU: docker: exit status 255: [PB Info 2026-Dec-10 08:44:58] ------------------------------------------------------------------------------
+[PB Info 2026-Dec-10 08:44:58] ||                 Parabricks accelerated Genomics Pipeline                 ||
+[PB Info 2026-Dec-10 08:44:58] ||                              Version 4.8.0-1                             ||
+[PB Info 2026-Dec-10 08:44:58] ||                                 minimap2                                 ||
+[PB Info 2026-Dec-10 08:44:58] ------------------------------------------------------------------------------
+[PB Info 2026-Dec-10 08:45:02] -------------------------------------
+[PB Info 2026-Dec-10 08:45:02] Elapsed-Minutes  Processed-Reads
+[PB Info 2026-Dec-10 08:45:02] -------------------------------------
+[PB Info 2026-Dec-10 08:45:02]       0.0                     0
+[PB Info 2026-Dec-10 08:45:08]       0.1                     0
+[PB Info 2026-Dec-10 08:45:14]       0.2                     0
+[PB Info 2026-Dec-10 08:45:20]       0.3                     0
+[PB Info 2026-Dec-10 08:45:26]       0.4                 29000
+[PB Info 2026-Dec-10 08:45:32]       0.5                 33000
+[PB Info 2026-Dec-10 08:45:38]       0.6                 51000
+[PB Info 2026-Dec-10 08:45:44]       0.7                 96000
+[PB Info 2026-Dec-10 08:45:50]       0.8                117000
+[PB Info 2026-Dec-10 08:45:56]       0.9                128000
+[PB Info 2026-Dec-10 08:46:02]       1.0                171000
+[PB Info 2026-Dec-10 08:46:08]       1.1                195000
+[PB Info 2026-Dec-10 08:46:14]       1.2                207000
+[PB Info 2026-Dec-10 08:46:20]       1.3                239000
+[PB Info 2026-Dec-10 08:46:26]       1.4                268000
+[PB Info 2026-Dec-10 08:46:32]       1.5                289000
+[PB Info 2026-Dec-10 08:46:38]       1.6                305000
+[PB Info 2026-Dec-10 08:46:44]       1.7                339000
+[PB Info 2026-Dec-10 08:46:50]       1.8                366000
+[PB Info 2026-Dec-10 08:46:56]       1.9                384000
+[PB Info 2026-Dec-10 08:47:02]       2.0                414000
+[PB Info 2026-Dec-10 08:47:08]       2.1                438000
+[PB Info 2026-Dec-10 08:47:14]       2.2                461000
+[PB Info 2026-Dec-10 08:47:20]       2.3                483000
+[PB Info 2026-Dec-10 08:47:26]       2.4                512000
+[PB Info 2026-Dec-10 08:47:32]       2.5                532000
+[PB Info 2026-Dec-10 08:47:38]       2.6                562000
+[PB Info 2026-Dec-10 08:47:44]       2.7                583000
+[PB Info 2026-Dec-10 08:47:50]       2.8                608000
+[PB Info 2026-Dec-10 08:47:56]       2.9                633000
+[PB Info 2026-Dec-10 08:48:02]       3.0                655000
+[PB Info 2026-Dec-10 08:48:08]       3.1                676000
+[PB Info 2026-Dec-10 08:48:14]       3.2                703000
+[PB Info 2026-Dec-10 08:48:20]       3.3                726000
+[PB Info 2026-Dec-10 08:48:26]       3.4                750000
+[PB Info 2026-Dec-10 08:48:32]       3.5                766000
+[PB Info 2026-Dec-10 08:48:38]       3.6                786000
+[PB Info 2026-Dec-10 08:48:44]       3.7                789000
+[PB Info 2026-Dec-10 08:48:50]       3.8                800000
+[PB Info 2026-Dec-10 08:48:56]       3.9                828000
+[PB Info 2026-Dec-10 08:49:02]       4.0                860000
+[PB Info 2026-Dec-10 08:49:08]       4.1                880000
+[PB Info 2026-Dec-10 08:49:14]       4.2                903000
+[PB Info 2026-Dec-10 08:49:20]       4.3                910000
+[PB Info 2026-Dec-10 08:49:26]       4.4                910000
+[PB Info 2026-Dec-10 08:49:32]       4.5                910000
+[PB Info 2026-Dec-10 08:49:38]       4.6                915000
+[PB Info 2026-Dec-10 08:49:44]       4.7                939000
+[PB Info 2026-Dec-10 08:49:50]       4.8                960000
+[PB Info 2026-Dec-10 08:49:56]       4.9                985000
+[PB Info 2026-Dec-10 08:50:02]       5.0               1011000
+[PB Info 2026-Dec-10 08:50:08]       5.1               1032000
+[PB Info 2026-Dec-10 08:50:14]       5.2               1044000
+[PB Info 2026-Dec-10 08:50:20]       5.3               1069000
+[PB Info 2026-Dec-10 08:50:26]       5.4               1086000
+[PB Info 2026-Dec-10 08:50:32]       5.5               1113000
+[PB Info 2026-Dec-10 08:50:38]       5.6               1132000
+[PB Info 2026-Dec-10 08:50:44]       5.7               1157000
+[PB Info 2026-Dec-10 08:50:50]       5.8               1172000
+[PB Info 2026-Dec-10 08:50:56]       5.9               1196000
+[PB Info 2026-Dec-10 08:51:02]       6.0               1206000
+[PB Info 2026-Dec-10 08:51:08]       6.1               1211000
+[PB Info 2026-Dec-10 08:51:14]       6.2               1217000
+[PB Info 2026-Dec-10 08:51:20]       6.3               1238000
+[PB Info 2026-Dec-10 08:51:26]       6.4               1252000
+[PB Info 2026-Dec-10 08:51:32]       6.5               1276000
+[PB Info 2026-Dec-10 08:51:38]       6.6               1295000
+[PB Info 2026-Dec-10 08:51:44]       6.7               1319000
+[PB Info 2026-Dec-10 08:51:50]       6.8               1330000
+[PB Info 2026-Dec-10 08:51:56]       6.9               1337000
+[PB Info 2026-Dec-10 08:52:02]       7.0               1352000
+
+[GPU 0] docker run --rm --gpus "device=0" --user 1002:1003 -v /data/genomes/pepo/C39/assembly:/data/genomes/pepo/C39/assembly -v /data/plennegy_data/pepo/2021/238R_Pool1_LR/clean_reads:/data/plennegy_data/pepo
+/2021/238R_Pool1_LR/clean_reads -v /data/plennegy_data/pepo/2021/238R_Pool1_LR/reference_genomes/c39/bams:/data/plennegy_data/pepo/2021/238R_Pool1_LR/reference_genomes/c39/bams -v /scratch/gw/genome-whisperer/
+negy_data_pepo_2021_238R_Pool1_LR_reference_genomes_c39_bams-c1c43fee642d4fdf:/scratch/gw/genome-whisperer/negy_data_pepo_2021_238R_Pool1_LR_reference_genomes_c39_bams-c1c43fee642d4fdf --workdir /scratch/gw/ge
+nome-whisperer/negy_data_pepo_2021_238R_Pool1_LR_reference_genomes_c39_bams-c1c43fee642d4fdf nvcr.io/nvidia/clara/clara-parabricks:4.8.0-1 pbrun minimap2 --ref /data/genomes/pepo/C39/assembly/Cpepo_C39_genome.
+fa --in-fq /data/plennegy_data/pepo/2021/238R_Pool1_LR/clean_reads/238R_Pool_1.fastq.gz --out-bam /data/plennegy_data/pepo/2021/238R_Pool1_LR/reference_genomes/c39/bams/238R_Pool1_LR.sorted.partial.bam --prese
+t map-pbmm2 --read-group-sm 238R_Pool1_LR --read-group-lb 238R_Pool1_LR_1 --read-group-pl PACBIO --read-group-id-prefix 238R_Pool1_LR --tmp-dir /scratch/gw/genome-whisperer/negy_data_pepo_2021_238R_Pool1_LR_re
+ference_genomes_c39_bams-c1c43fee642d4fdf --num-gpus 1
+
+CMD error: exit status 255 ([PB Info 2026-Dec-10 08:52:20] ------------------------------------------------------------------------------
+[PB Info 2026-Dec-10 08:52:20] ||                 Parabricks accelerated Genomics Pipeline                 ||
+[PB Info 2026-Dec-10 08:52:20] ||                              Version 4.8.0-1                             ||
+[PB Info 2026-Dec-10 08:52:20] ||                                 minimap2                                 ||
+[PB Info 2026-Dec-10 08:52:20] ------------------------------------------------------------------------------
+[PB Info 2026-Dec-10 08:52:25] -------------------------------------
+[PB Info 2026-Dec-10 08:52:25] Elapsed-Minutes  Processed-Reads
+[PB Info 2026-Dec-10 08:52:25] -------------------------------------
+[PB Info 2026-Dec-10 08:52:25]       0.0                     0
+[PB Info 2026-Dec-10 08:52:31]       0.1                     0
+[PB Info 2026-Dec-10 08:52:37]       0.2                     0
+[PB Info 2026-Dec-10 08:52:43]       0.3                     0
+[PB Info 2026-Dec-10 08:52:49]       0.4                 12000
+[PB Info 2026-Dec-10 08:52:55]       0.5                 29000
+[PB Info 2026-Dec-10 08:53:01]       0.6                 30000
+[PB Info 2026-Dec-10 08:53:07]       0.7                 59000
+[PB Info 2026-Dec-10 08:53:13]       0.8                103000
+[PB Info 2026-Dec-10 08:53:19]       0.9                119000
+[PB Info 2026-Dec-10 08:53:25]       1.0                124000
+[PB Info 2026-Dec-10 08:53:31]       1.1                162000
+[PB Info 2026-Dec-10 08:53:37]       1.2                192000
+[PB Info 2026-Dec-10 08:53:43]       1.3                202000
+[PB Info 2026-Dec-10 08:53:49]       1.4                217000
+[PB Info 2026-Dec-10 08:53:55]       1.5                260000
+[PB Info 2026-Dec-10 08:54:01]       1.6                282000
+[PB Info 2026-Dec-10 08:54:07]       1.7                292000
+[PB Info 2026-Dec-10 08:54:13]       1.8                316000
+[PB Info 2026-Dec-10 08:54:19]       1.9                349000
+[PB Info 2026-Dec-10 08:54:25]       2.0                373000
+[PB Info 2026-Dec-10 08:54:31]       2.1                381000
+[PB Info 2026-Dec-10 08:54:37]       2.2                417000
+[PB Info 2026-Dec-10 08:54:43]       2.3                441000
+[PB Info 2026-Dec-10 08:54:49]       2.4                463000
+[PB Info 2026-Dec-10 08:54:55]       2.5                480000
+[PB Info 2026-Dec-10 08:55:01]       2.6                509000
+[PB Info 2026-Dec-10 08:55:07]       2.7                529000
+[PB Info 2026-Dec-10 08:55:13]       2.8                551000
+[PB Info 2026-Dec-10 08:55:19]       2.9                575000
+[PB Info 2026-Dec-10 08:55:25]       3.0                596000
+[PB Info 2026-Dec-10 08:55:31]       3.1                621000
+[PB Info 2026-Dec-10 08:55:37]       3.2                639000
+[PB Info 2026-Dec-10 08:55:43]       3.3                664000
+[PB Info 2026-Dec-10 08:55:49]       3.4                685000
+[PB Info 2026-Dec-10 08:55:55]       3.5                702000
+[PB Info 2026-Dec-10 08:56:01]       3.6                729000
+[PB Info 2026-Dec-10 08:56:07]       3.7                751000
+[PB Info 2026-Dec-10 08:56:13]       3.8                775000
+[PB Info 2026-Dec-10 08:56:19]       3.9                792000
+[PB Info 2026-Dec-10 08:56:25]       4.0                822000
+[PB Info 2026-Dec-10 08:56:31]       4.1                841000
+[PB Info 2026-Dec-10 08:56:37]       4.2                860000
+[PB Info 2026-Dec-10 08:56:43]       4.3                883000
+[PB Info 2026-Dec-10 08:56:49]       4.4                908000
+[PB Info 2026-Dec-10 08:56:55]       4.5                931000
+[PB Info 2026-Dec-10 08:57:01]       4.6                948000
+[PB Info 2026-Dec-10 08:57:07]       4.7                976000
+[PB Info 2026-Dec-10 08:57:13]       4.8                993000
+[PB Info 2026-Dec-10 08:57:19]       4.9               1019000
+[PB Info 2026-Dec-10 08:57:25]       5.0               1038000
+[PB Info 2026-Dec-10 08:57:31]       5.1               1061000
+[PB Info 2026-Dec-10 08:57:37]       5.2               1088000
+[PB Info 2026-Dec-10 08:57:43]       5.3               1111000
+[PB Info 2026-Dec-10 08:57:49]       5.4               1134000
+[PB Info 2026-Dec-10 08:57:55]       5.5               1154000
+[PB Info 2026-Dec-10 08:58:01]       5.6               1166000
+[PB Info 2026-Dec-10 08:58:07]       5.7               1166000
+[PB Info 2026-Dec-10 08:58:13]       5.8               1167000
+[PB Info 2026-Dec-10 08:58:19]       5.9               1194000
+[PB Info 2026-Dec-10 08:58:25]       6.0               1264000
+[PB Info 2026-Dec-10 08:58:31]       6.1               1285000
+[PB Info 2026-Dec-10 08:58:37]       6.2               1289000
+[PB Info 2026-Dec-10 08:58:43]       6.3               1290000
+[PB Info 2026-Dec-10 08:58:49]       6.4               1293000
+[PB Info 2026-Dec-10 08:58:55]       6.5               1310000
+[PB Info 2026-Dec-10 08:59:01]       6.6               1388000
+[PB Info 2026-Dec-10 08:59:07]       6.7               1405000
+[PB Info 2026-Dec-10 08:59:13]       6.8               1415000
+[PB Info 2026-Dec-10 08:59:19]       6.9               1415000
+[PB Info 2026-Dec-10 08:59:25]       7.0               1415000
+[PB Info 2026-Dec-10 08:59:31]       7.1               1465000
+[PB Info 2026-Dec-10 08:59:37]       7.2               1515000
+[PB Info 2026-Dec-10 08:59:43]       7.3               1536000
+[PB Info 2026-Dec-10 08:59:49]       7.4               1536000
+[PB Info 2026-Dec-10 08:59:55]       7.5               1537000
+[PB Info 2026-Dec-10 09:00:01]       7.6               1537000
+[PB Info 2026-Dec-10 09:00:07]       7.7               1537000
+[PB Info 2026-Dec-10 09:00:13]       7.8               1542000
+[PB Info 2026-Dec-10 09:00:19]       7.9               1563000
+[PB Info 2026-Dec-10 09:00:25]       8.0               1616000
+[PB Info 2026-Dec-10 09:00:31]       8.1               1689000
+[PB Info 2026-Dec-10 09:00:37]       8.2               1690000
+[PB Info 2026-Dec-10 09:00:43]       8.3               1690000
+[PB Info 2026-Dec-10 09:00:49]       8.4               1690000
+[PB Info 2026-Dec-10 09:00:55]       8.5               1691000)
+[238R_Pool1_LR] Alignment failed: minimap2 (long reads) on the GPU: docker: exit status 255: [PB Info 2026-Dec-10 08:52:20] ------------------------------------------------------------------------------
+[PB Info 2026-Dec-10 08:52:20] ||                 Parabricks accelerated Genomics Pipeline                 ||
+[PB Info 2026-Dec-10 08:52:20] ||                              Version 4.8.0-1                             ||
+[PB Info 2026-Dec-10 08:52:20] ||                                 minimap2                                 ||
+[PB Info 2026-Dec-10 08:52:20] ------------------------------------------------------------------------------
+[PB Info 2026-Dec-10 08:52:25] -------------------------------------
+[PB Info 2026-Dec-10 08:52:25] Elapsed-Minutes  Processed-Reads
+[PB Info 2026-Dec-10 08:52:25] -------------------------------------
+[PB Info 2026-Dec-10 08:52:25]       0.0                     0
+[PB Info 2026-Dec-10 08:52:31]       0.1                     0
+[PB Info 2026-Dec-10 08:52:37]       0.2                     0
+[PB Info 2026-Dec-10 08:52:43]       0.3                     0
+[PB Info 2026-Dec-10 08:52:49]       0.4                 12000
+[PB Info 2026-Dec-10 08:52:55]       0.5                 29000
+[PB Info 2026-Dec-10 08:53:01]       0.6                 30000
+[PB Info 2026-Dec-10 08:53:07]       0.7                 59000
+[PB Info 2026-Dec-10 08:53:13]       0.8                103000
+[PB Info 2026-Dec-10 08:53:19]       0.9                119000
+[PB Info 2026-Dec-10 08:53:25]       1.0                124000
+[PB Info 2026-Dec-10 08:53:31]       1.1                162000
+[PB Info 2026-Dec-10 08:53:37]       1.2                192000
+[PB Info 2026-Dec-10 08:53:43]       1.3                202000
+[PB Info 2026-Dec-10 08:53:49]       1.4                217000
+[PB Info 2026-Dec-10 08:53:55]       1.5                260000
+[PB Info 2026-Dec-10 08:54:01]       1.6                282000
+[PB Info 2026-Dec-10 08:54:07]       1.7                292000
+[PB Info 2026-Dec-10 08:54:13]       1.8                316000
+[PB Info 2026-Dec-10 08:54:19]       1.9                349000
+[PB Info 2026-Dec-10 08:54:25]       2.0                373000
+[PB Info 2026-Dec-10 08:54:31]       2.1                381000
+[PB Info 2026-Dec-10 08:54:37]       2.2                417000
+[PB Info 2026-Dec-10 08:54:43]       2.3                441000
+[PB Info 2026-Dec-10 08:54:49]       2.4                463000
+[PB Info 2026-Dec-10 08:54:55]       2.5                480000
+[PB Info 2026-Dec-10 08:55:01]       2.6                509000
+[PB Info 2026-Dec-10 08:55:07]       2.7                529000
+[PB Info 2026-Dec-10 08:55:13]       2.8                551000
+[PB Info 2026-Dec-10 08:55:19]       2.9                575000
+[PB Info 2026-Dec-10 08:55:25]       3.0                596000
+[PB Info 2026-Dec-10 08:55:31]       3.1                621000
+[PB Info 2026-Dec-10 08:55:37]       3.2                639000
+[PB Info 2026-Dec-10 08:55:43]       3.3                664000
+[PB Info 2026-Dec-10 08:55:49]       3.4                685000
+[PB Info 2026-Dec-10 08:55:55]       3.5                702000
+[PB Info 2026-Dec-10 08:56:01]       3.6                729000
+[PB Info 2026-Dec-10 08:56:07]       3.7                751000
+[PB Info 2026-Dec-10 08:56:13]       3.8                775000
+[PB Info 2026-Dec-10 08:56:19]       3.9                792000
+[PB Info 2026-Dec-10 08:56:25]       4.0                822000
+[PB Info 2026-Dec-10 08:56:31]       4.1                841000
+[PB Info 2026-Dec-10 08:56:37]       4.2                860000
+[PB Info 2026-Dec-10 08:56:43]       4.3                883000
+[PB Info 2026-Dec-10 08:56:49]       4.4                908000
+[PB Info 2026-Dec-10 08:56:55]       4.5                931000
+[PB Info 2026-Dec-10 08:57:01]       4.6                948000
+[PB Info 2026-Dec-10 08:57:07]       4.7                976000
+[PB Info 2026-Dec-10 08:57:13]       4.8                993000
+[PB Info 2026-Dec-10 08:57:19]       4.9               1019000
+[PB Info 2026-Dec-10 08:57:25]       5.0               1038000
+[PB Info 2026-Dec-10 08:57:31]       5.1               1061000
+[PB Info 2026-Dec-10 08:57:37]       5.2               1088000
+[PB Info 2026-Dec-10 08:57:43]       5.3               1111000
+[PB Info 2026-Dec-10 08:57:49]       5.4               1134000
+[PB Info 2026-Dec-10 08:57:55]       5.5               1154000
+[PB Info 2026-Dec-10 08:58:01]       5.6               1166000
+[PB Info 2026-Dec-10 08:58:07]       5.7               1166000
+[PB Info 2026-Dec-10 08:58:13]       5.8               1167000
+[PB Info 2026-Dec-10 08:58:19]       5.9               1194000
+[PB Info 2026-Dec-10 08:58:25]       6.0               1264000
+[PB Info 2026-Dec-10 08:58:31]       6.1               1285000
+[PB Info 2026-Dec-10 08:58:37]       6.2               1289000
+[PB Info 2026-Dec-10 08:58:43]       6.3               1290000
+[PB Info 2026-Dec-10 08:58:49]       6.4               1293000
+[PB Info 2026-Dec-10 08:58:55]       6.5               1310000
+[PB Info 2026-Dec-10 08:59:01]       6.6               1388000
+[PB Info 2026-Dec-10 08:59:07]       6.7               1405000
+[PB Info 2026-Dec-10 08:59:13]       6.8               1415000
+[PB Info 2026-Dec-10 08:59:19]       6.9               1415000
+[PB Info 2026-Dec-10 08:59:25]       7.0               1415000
+[PB Info 2026-Dec-10 08:59:31]       7.1               1465000
+[PB Info 2026-Dec-10 08:59:37]       7.2               1515000
+[PB Info 2026-Dec-10 08:59:43]       7.3               1536000
+[PB Info 2026-Dec-10 08:59:49]       7.4               1536000
+[PB Info 2026-Dec-10 08:59:55]       7.5               1537000
+[PB Info 2026-Dec-10 09:00:01]       7.6               1537000
+[PB Info 2026-Dec-10 09:00:07]       7.7               1537000
+[PB Info 2026-Dec-10 09:00:13]       7.8               1542000
+[PB Info 2026-Dec-10 09:00:19]       7.9               1563000
+[PB Info 2026-Dec-10 09:00:25]       8.0               1616000
+[PB Info 2026-Dec-10 09:00:31]       8.1               1689000
+[PB Info 2026-Dec-10 09:00:37]       8.2               1690000
+[PB Info 2026-Dec-10 09:00:43]       8.3               1690000
+[PB Info 2026-Dec-10 09:00:49]       8.4               1690000
+[PB Info 2026-Dec-10 09:00:55]       8.5               1691000
+[238R_Pool1_LR] failed: minimap2 (long reads) on the GPU: docker: exit status 255: [PB Info 2026-Dec-10 08:52:20] ------------------------------------------------------------------------------
+[PB Info 2026-Dec-10 08:52:20] ||                 Parabricks accelerated Genomics Pipeline                 ||
+[PB Info 2026-Dec-10 08:52:20] ||                              Version 4.8.0-1                             ||
+[PB Info 2026-Dec-10 08:52:20] ||                                 minimap2                                 ||
+[PB Info 2026-Dec-10 08:52:20] ------------------------------------------------------------------------------
+[PB Info 2026-Dec-10 08:52:25] -------------------------------------
+[PB Info 2026-Dec-10 08:52:25] Elapsed-Minutes  Processed-Reads
+[PB Info 2026-Dec-10 08:52:25] -------------------------------------
+[PB Info 2026-Dec-10 08:52:25]       0.0                     0
+[PB Info 2026-Dec-10 08:52:31]       0.1                     0
+[PB Info 2026-Dec-10 08:52:37]       0.2                     0
+[PB Info 2026-Dec-10 08:52:43]       0.3                     0
+[PB Info 2026-Dec-10 08:52:49]       0.4                 12000
+[PB Info 2026-Dec-10 08:52:55]       0.5                 29000
+[PB Info 2026-Dec-10 08:53:01]       0.6                 30000
+[PB Info 2026-Dec-10 08:53:07]       0.7                 59000
+[PB Info 2026-Dec-10 08:53:13]       0.8                103000
+[PB Info 2026-Dec-10 08:53:19]       0.9                119000
+[PB Info 2026-Dec-10 08:53:25]       1.0                124000
+[PB Info 2026-Dec-10 08:53:31]       1.1                162000
+[PB Info 2026-Dec-10 08:53:37]       1.2                192000
+[PB Info 2026-Dec-10 08:53:43]       1.3                202000
+[PB Info 2026-Dec-10 08:53:49]       1.4                217000
+[PB Info 2026-Dec-10 08:53:55]       1.5                260000
+[PB Info 2026-Dec-10 08:54:01]       1.6                282000
+[PB Info 2026-Dec-10 08:54:07]       1.7                292000
+[PB Info 2026-Dec-10 08:54:13]       1.8                316000
+[PB Info 2026-Dec-10 08:54:19]       1.9                349000
+[PB Info 2026-Dec-10 08:54:25]       2.0                373000
+[PB Info 2026-Dec-10 08:54:31]       2.1                381000
+[PB Info 2026-Dec-10 08:54:37]       2.2                417000
+[PB Info 2026-Dec-10 08:54:43]       2.3                441000
+[PB Info 2026-Dec-10 08:54:49]       2.4                463000
+[PB Info 2026-Dec-10 08:54:55]       2.5                480000
+[PB Info 2026-Dec-10 08:55:01]       2.6                509000
+[PB Info 2026-Dec-10 08:55:07]       2.7                529000
+[PB Info 2026-Dec-10 08:55:13]       2.8                551000
+[PB Info 2026-Dec-10 08:55:19]       2.9                575000
+[PB Info 2026-Dec-10 08:55:25]       3.0                596000
+[PB Info 2026-Dec-10 08:55:31]       3.1                621000
+[PB Info 2026-Dec-10 08:55:37]       3.2                639000
+[PB Info 2026-Dec-10 08:55:43]       3.3                664000
+[PB Info 2026-Dec-10 08:55:49]       3.4                685000
+[PB Info 2026-Dec-10 08:55:55]       3.5                702000
+[PB Info 2026-Dec-10 08:56:01]       3.6                729000
+[PB Info 2026-Dec-10 08:56:07]       3.7                751000
+[PB Info 2026-Dec-10 08:56:13]       3.8                775000
+[PB Info 2026-Dec-10 08:56:19]       3.9                792000
+[PB Info 2026-Dec-10 08:56:25]       4.0                822000
+[PB Info 2026-Dec-10 08:56:31]       4.1                841000
+[PB Info 2026-Dec-10 08:56:37]       4.2                860000
+[PB Info 2026-Dec-10 08:56:43]       4.3                883000
+[PB Info 2026-Dec-10 08:56:49]       4.4                908000
+[PB Info 2026-Dec-10 08:56:55]       4.5                931000
+[PB Info 2026-Dec-10 08:57:01]       4.6                948000
+[PB Info 2026-Dec-10 08:57:07]       4.7                976000
+[PB Info 2026-Dec-10 08:57:13]       4.8                993000
+[PB Info 2026-Dec-10 08:57:19]       4.9               1019000
+[PB Info 2026-Dec-10 08:57:25]       5.0               1038000
+[PB Info 2026-Dec-10 08:57:31]       5.1               1061000
+[PB Info 2026-Dec-10 08:57:37]       5.2               1088000
+[PB Info 2026-Dec-10 08:57:43]       5.3               1111000
+[PB Info 2026-Dec-10 08:57:49]       5.4               1134000
+[PB Info 2026-Dec-10 08:57:55]       5.5               1154000
+[PB Info 2026-Dec-10 08:58:01]       5.6               1166000
+[PB Info 2026-Dec-10 08:58:07]       5.7               1166000
+[PB Info 2026-Dec-10 08:58:13]       5.8               1167000
+[PB Info 2026-Dec-10 08:58:19]       5.9               1194000
+[PB Info 2026-Dec-10 08:58:25]       6.0               1264000
+[PB Info 2026-Dec-10 08:58:31]       6.1               1285000
+[PB Info 2026-Dec-10 08:58:37]       6.2               1289000
+[PB Info 2026-Dec-10 08:58:43]       6.3               1290000
+[PB Info 2026-Dec-10 08:58:49]       6.4               1293000
+[PB Info 2026-Dec-10 08:58:55]       6.5               1310000
+[PB Info 2026-Dec-10 08:59:01]       6.6               1388000
+[PB Info 2026-Dec-10 08:59:07]       6.7               1405000
+[PB Info 2026-Dec-10 08:59:13]       6.8               1415000
+[PB Info 2026-Dec-10 08:59:19]       6.9               1415000
+[PB Info 2026-Dec-10 08:59:25]       7.0               1415000
+[PB Info 2026-Dec-10 08:59:31]       7.1               1465000
+[PB Info 2026-Dec-10 08:59:37]       7.2               1515000
+[PB Info 2026-Dec-10 08:59:43]       7.3               1536000
+[PB Info 2026-Dec-10 08:59:49]       7.4               1536000
+[PB Info 2026-Dec-10 08:59:55]       7.5               1537000
+[PB Info 2026-Dec-10 09:00:01]       7.6               1537000
+[PB Info 2026-Dec-10 09:00:07]       7.7               1537000
+[PB Info 2026-Dec-10 09:00:13]       7.8               1542000
+[PB Info 2026-Dec-10 09:00:19]       7.9               1563000
+[PB Info 2026-Dec-10 09:00:25]       8.0               1616000
+[PB Info 2026-Dec-10 09:00:31]       8.1               1689000
+[PB Info 2026-Dec-10 09:00:37]       8.2               1690000
+[PB Info 2026-Dec-10 09:00:43]       8.3               1690000
+[PB Info 2026-Dec-10 09:00:49]       8.4               1690000
+[PB Info 2026-Dec-10 09:00:55]       8.5               1691000
+
+Processed successfully: 48
+Successful samples: Alanis, Desert, Rocio, SQ377, SQ461, SQ462, SQ575, SQ596, SQ696, SQ709, SQ811, SQM014, SQM029, SQM121, SQM124, SQM168, SQM209, SQM225, SQM229, SQM233, SQM234, SQM235, CMV121R_Bulk24A, CMV12
+1R_Bulk4A, SQM097_LR, SQM238_LR, SQ738X754_F5, SQ738_F6, SQ807, SQM417, SQM418, SQM453, SQM454, SQM455, WHITAKER_LR, WHITAKER_SR, WHIT_CMV_RES, WHIT_CMV_SUS, CMVMANTRA_RES_BULK, CMVMANTRA_SUS_BULK, CMVROCIO_RE
+S1_BULK, CMVROCIO_RES2_BULK, CMVROCIO_SUS1_BULK, CMVROCIO_SUS2_BULK, VL057-RPA, VL058-SPA, VL059_5_SBULK, VL059_7_RBULK
+Failed:                2
+Failed samples:        238R_Pool1_LR, 238R_Pool2_LR
+2026/12/10 09:01:11 AlignReads failed: 2 sample(s) did not complete (failed: 2, scan failures: 0)
+godwin.mafireyi@plennegybfx:~/tools/genome-whisperer$ genome-whisperer AlignReads -d /data/plennegy_data -g /data/genomes/ --species pepo --ref-version c39 --quick --bqsr --bootstrap --gpu on
+genome-whisperer ver 3.1.0
+
+Dependency locations:
+Using samtools at /usr/bin/samtools
+Using gatk at /opt/genome-whisperer/deps/gatk-4.7.0.0/gatk
+Using bwa-mem2 at /opt/genome-whisperer/deps/bwa-mem2-2.2.1_x64-linux/bwa-mem2
+
+Parabricks: one GPU found. NVIDIA supports this but recommends two or more.
+Checking the Parabricks container nvcr.io/nvidia/clara/clara-parabricks:4.8.0-1 (the first run downloads it) ...
+Running Variant Calling using Plennegy data directory structure: /data/plennegy_data
+Discovered genomes: 12
+Auto-resolved reference: /data/genomes/pepo/C39/assembly/Cpepo_C39_genome.fa
+===================== Getting directories with the clean_reads directories =====================
+Sample dirs found: 50
+===================== Checking and validating alignment files currently in directory =====================
+[Alanis]- ÿ PASS. Skipping ...
+[Desert]- ÿ PASS. Skipping ...
+[Rocio]- ÿ PASS. Skipping ...
+[SQ377]- ÿ PASS. Skipping ...
+[SQ461]- ÿ PASS. Skipping ...
+[SQ462]- ÿ PASS. Skipping ...
+[SQ575]- ÿ PASS. Skipping ...
+[SQ596]- ÿ PASS. Skipping ...
+[SQ696]- ÿ PASS. Skipping ...
+[SQ709]- ÿ PASS. Skipping ...
+[SQ811]- ÿ PASS. Skipping ...
+[SQM014]- ÿ PASS. Skipping ...
+[SQM029]- ÿ PASS. Skipping ...
+[SQM121]- ÿ PASS. Skipping ...
+[SQM124]- ÿ PASS. Skipping ...
+[SQM168]- ÿ PASS. Skipping ...
+[SQM209]- ÿ PASS. Skipping ...
+[SQM225]- ÿ PASS. Skipping ...
+[SQM229]- ÿ PASS. Skipping ...
+[SQM233]- ÿ PASS. Skipping ...
+[SQM234]- ÿ PASS. Skipping ...
+[SQM235]- ÿ PASS. Skipping ...
+[238R_Pool1_LR] Long read sample
+[238R_Pool1_LR] Sample queued (pbmm2)  4 steps: [align_long_reads convert_rgmd_bam index_rgmd_cram cleanup]
+
+[238R_Pool2_LR] Long read sample
+[238R_Pool2_LR] Sample queued (pbmm2)  4 steps: [align_long_reads convert_rgmd_bam index_rgmd_cram cleanup]
+
+[CMV121R_Bulk24A]- ÿ PASS. Skipping ...
+[CMV121R_Bulk4A]- ÿ PASS. Skipping ...
+[SQM097_LR] Long read sample
+[SQM097_LR]- ÿ PASS (long read). Skipping ...
+[SQM238_LR] Long read sample
+[SQM238_LR]- ÿ PASS (long read). Skipping ...
+[SQ738X754_F5]- ÿ PASS. Skipping ...
+[SQ738_F6]- ÿ PASS. Skipping ...
+[SQ807]- ÿ PASS. Skipping ...
+[SQM417]- ÿ PASS. Skipping ...
+[SQM418]- ÿ PASS. Skipping ...
+[SQM453]- ÿ PASS. Skipping ...
+[SQM454]- ÿ PASS. Skipping ...
+[SQM455]- ÿ PASS. Skipping ...
+[WHITAKER_LR] Long read sample
+[WHITAKER_LR]- ÿ PASS (long read). Skipping ...
+[WHITAKER_SR]- ÿ PASS. Skipping ...
+[WHIT_CMV_RES]- ÿ PASS. Skipping ...
+[WHIT_CMV_SUS]- ÿ PASS. Skipping ...
+[CMVMANTRA_RES_BULK]- ÿ PASS. Skipping ...
+[CMVMANTRA_SUS_BULK]- ÿ PASS. Skipping ...
+[CMVROCIO_RES1_BULK]- ÿ PASS. Skipping ...
+[CMVROCIO_RES2_BULK]- ÿ PASS. Skipping ...
+[CMVROCIO_SUS1_BULK]- ÿ PASS. Skipping ...
+[CMVROCIO_SUS2_BULK]- ÿ PASS. Skipping ...
+[VL057-RPA]- ÿ PASS. Skipping ...
+[VL058-SPA]- ÿ PASS. Skipping ...
+[VL059_5_SBULK]- ÿ PASS. Skipping ...
+[VL059_7_RBULK]- ÿ PASS. Skipping ...
+Samples complete: 48
+Samples queued:   2 (0 short-read, 2 long-read)
+
+-------------------------------------- Queued Samples --------------------------------------
+238R_Pool1_LR (pbmm2)
+
+To DO:
+-------------------------------------------------
+
+align_long_reads
+convert_rgmd_bam
+index_rgmd_cram
+cleanup
+
+
+================================================================
+
+238R_Pool2_LR (pbmm2)
+
+To DO:
+-------------------------------------------------
+
+align_long_reads
+convert_rgmd_bam
+index_rgmd_cram
+cleanup
+
+
+================================================================
+
+----------------------------------------------------------------------------------------------
+GPU: Parabricks 4.8.0-1 on GPU 0 NVIDIA RTX PRO 4000 Blackwell (23 GB, sm_120); 1 GPU(s) per job, 1 concurrent job(s), low-memory=false
+
+Dependency locations:
+Using pbmm2 at /opt/genome-whisperer/deps/pbmm2/pbmm2
+
+Using pbmm2 index: /data/genomes/pepo/C39/assembly/Cpepo_C39_genome.fa.HIFI.mmi
+Processing 2 samples using 4 threads each (Max parallel jobs: 32)
+GATK: 8 JVM slots, -Xms2g -Xmx7g per sample step, -Xms1g -Xmx8g per shard, 24 interval shards, 4 pair-HMM threads
+
+
+--------------------- Long read wave: 2 sample(s) ---------------------
+
+
+Processing sample: 238R_Pool2_LR ....
+
+
+Processing sample: 238R_Pool1_LR ....
+
+[238R_Pool2_LR] Plan (4 steps): [align_long_reads convert_rgmd_bam index_rgmd_cram cleanup]
+[238R_Pool2_LR] Step 1/4: align_long_reads
+[238R_Pool2_LR] Validating long reads: /data/plennegy_data/pepo/2021/238R_Pool2_LR/clean_reads/238R_Pool_2.fastq.gz
+
+-------------------------------------------------------------------
+gzip -t /data/plennegy_data/pepo/2021/238R_Pool2_LR/clean_reads/238R_Pool_2.fastq.gz
+-------------------------------------------------------------------
+
+[238R_Pool1_LR] Plan (4 steps): [align_long_reads convert_rgmd_bam index_rgmd_cram cleanup]
+[238R_Pool1_LR] Step 1/4: align_long_reads
+[238R_Pool1_LR] Validating long reads: /data/plennegy_data/pepo/2021/238R_Pool1_LR/clean_reads/238R_Pool_1.fastq.gz
+
+-------------------------------------------------------------------
+gzip -t /data/plennegy_data/pepo/2021/238R_Pool1_LR/clean_reads/238R_Pool_1.fastq.gz
+-------------------------------------------------------------------
+
+[238R_Pool2_LR] Long reads are valid
+[238R_Pool2_LR] minimap2 (long reads) on the GPU (Parabricks) ...
+
+[GPU 0] docker run --rm --gpus "device=0" --user 1002:1003 -v /data/genomes/pepo/C39/assembly:/data/genomes/pepo/C39/assembly -v /data/plennegy_data/pepo/2021/238R_Pool2_LR/clean_reads:/data/plennegy_data/pepo
+/2021/238R_Pool2_LR/clean_reads -v /data/plennegy_data/pepo/2021/238R_Pool2_LR/reference_genomes/c39/bams:/data/plennegy_data/pepo/2021/238R_Pool2_LR/reference_genomes/c39/bams -v /scratch/gw/genome-whisperer/
+negy_data_pepo_2021_238R_Pool2_LR_reference_genomes_c39_bams-a01ff84a46f4a82e:/scratch/gw/genome-whisperer/negy_data_pepo_2021_238R_Pool2_LR_reference_genomes_c39_bams-a01ff84a46f4a82e --workdir /scratch/gw/ge
+nome-whisperer/negy_data_pepo_2021_238R_Pool2_LR_reference_genomes_c39_bams-a01ff84a46f4a82e nvcr.io/nvidia/clara/clara-parabricks:4.8.0-1 pbrun minimap2 --ref /data/genomes/pepo/C39/assembly/Cpepo_C39_genome.
+fa --in-fq /data/plennegy_data/pepo/2021/238R_Pool2_LR/clean_reads/238R_Pool_2.fastq.gz --out-bam /data/plennegy_data/pepo/2021/238R_Pool2_LR/reference_genomes/c39/bams/238R_Pool2_LR.sorted.partial.bam --prese
+t map-pbmm2 --read-group-sm 238R_Pool2_LR --read-group-lb 238R_Pool2_LR_1 --read-group-pl PACBIO --read-group-id-prefix 238R_Pool2_LR --tmp-dir /scratch/gw/genome-whisperer/negy_data_pepo_2021_238R_Pool2_LR_re
+ference_genomes_c39_bams-a01ff84a46f4a82e --num-gpus 1
+
+[238R_Pool1_LR] Long reads are valid
+[238R_Pool1_LR] minimap2 (long reads) on the GPU (Parabricks) ...
+CMD error: exit status 255 ([PB Info 2026-Dec-10 10:35:30] ------------------------------------------------------------------------------
+[PB Info 2026-Dec-10 10:35:30] ||                 Parabricks accelerated Genomics Pipeline                 ||
+[PB Info 2026-Dec-10 10:35:30] ||                              Version 4.8.0-1                             ||
+[PB Info 2026-Dec-10 10:35:30] ||                                 minimap2                                 ||
+[PB Info 2026-Dec-10 10:35:30] ------------------------------------------------------------------------------
+[PB Info 2026-Dec-10 10:35:36] -------------------------------------
+[PB Info 2026-Dec-10 10:35:36] Elapsed-Minutes  Processed-Reads
+[PB Info 2026-Dec-10 10:35:36] -------------------------------------
+[PB Info 2026-Dec-10 10:35:36]       0.0                     0
+[PB Info 2026-Dec-10 10:35:42]       0.1                     0
+[PB Info 2026-Dec-10 10:35:48]       0.2                     0
+[PB Info 2026-Dec-10 10:35:54]       0.3                  1000
+[PB Info 2026-Dec-10 10:36:00]       0.4                 29000
+[PB Info 2026-Dec-10 10:36:06]       0.5                 35000
+[PB Info 2026-Dec-10 10:36:12]       0.6                 57000
+[PB Info 2026-Dec-10 10:36:18]       0.7                 99000
+[PB Info 2026-Dec-10 10:36:24]       0.8                115000
+[PB Info 2026-Dec-10 10:36:30]       0.9                128000
+[PB Info 2026-Dec-10 10:36:36]       1.0                169000
+[PB Info 2026-Dec-10 10:36:42]       1.1                192000
+[PB Info 2026-Dec-10 10:36:48]       1.2                209000
+[PB Info 2026-Dec-10 10:36:54]       1.3                242000
+[PB Info 2026-Dec-10 10:37:00]       1.4                266000
+[PB Info 2026-Dec-10 10:37:06]       1.5                284000
+[PB Info 2026-Dec-10 10:37:12]       1.6                320000
+[PB Info 2026-Dec-10 10:37:18]       1.7                343000
+[PB Info 2026-Dec-10 10:37:24]       1.8                369000
+[PB Info 2026-Dec-10 10:37:30]       1.9                396000
+[PB Info 2026-Dec-10 10:37:36]       2.0                417000
+[PB Info 2026-Dec-10 10:37:42]       2.1                434000
+[PB Info 2026-Dec-10 10:37:48]       2.2                468000
+[PB Info 2026-Dec-10 10:37:54]       2.3                491000
+[PB Info 2026-Dec-10 10:38:01]       2.4                512000
+[PB Info 2026-Dec-10 10:38:07]       2.5                537000
+[PB Info 2026-Dec-10 10:38:13]       2.6                564000
+[PB Info 2026-Dec-10 10:38:19]       2.7                590000
+[PB Info 2026-Dec-10 10:38:25]       2.8                615000
+[PB Info 2026-Dec-10 10:38:31]       2.9                640000
+[PB Info 2026-Dec-10 10:38:37]       3.0                664000
+[PB Info 2026-Dec-10 10:38:43]       3.1                686000
+[PB Info 2026-Dec-10 10:38:49]       3.2                713000
+[PB Info 2026-Dec-10 10:38:55]       3.3                737000
+[PB Info 2026-Dec-10 10:39:01]       3.4                762000
+[PB Info 2026-Dec-10 10:39:07]       3.5                763000
+[PB Info 2026-Dec-10 10:39:13]       3.6                783000
+[PB Info 2026-Dec-10 10:39:19]       3.7                810000
+[PB Info 2026-Dec-10 10:39:25]       3.8                842000
+[PB Info 2026-Dec-10 10:39:31]       3.9                869000
+[PB Info 2026-Dec-10 10:39:37]       4.0                888000
+[PB Info 2026-Dec-10 10:39:43]       4.1                894000
+[PB Info 2026-Dec-10 10:39:49]       4.2                922000
+[PB Info 2026-Dec-10 10:39:55]       4.3                947000
+[PB Info 2026-Dec-10 10:40:01]       4.4                977000
+[PB Info 2026-Dec-10 10:40:07]       4.5               1003000
+[PB Info 2026-Dec-10 10:40:13]       4.6               1012000
+[PB Info 2026-Dec-10 10:40:19]       4.7               1030000
+[PB Info 2026-Dec-10 10:40:25]       4.8               1050000
+[PB Info 2026-Dec-10 10:40:31]       4.9               1067000
+[PB Info 2026-Dec-10 10:40:37]       5.0               1090000
+[PB Info 2026-Dec-10 10:40:43]       5.1               1122000
+[PB Info 2026-Dec-10 10:40:49]       5.2               1138000
+[PB Info 2026-Dec-10 10:40:55]       5.3               1160000
+[PB Info 2026-Dec-10 10:41:01]       5.4               1179000
+[PB Info 2026-Dec-10 10:41:07]       5.5               1188000
+[PB Info 2026-Dec-10 10:41:13]       5.6               1205000)
+
+[GPU 0] docker run --rm --gpus "device=0" --user 1002:1003 -v /data/genomes/pepo/C39/assembly:/data/genomes/pepo/C39/assembly -v /data/plennegy_data/pepo/2021/238R_Pool1_LR/clean_reads:/data/plennegy_data/pepo
+/2021/238R_Pool1_LR/clean_reads -v /data/plennegy_data/pepo/2021/238R_Pool1_LR/reference_genomes/c39/bams:/data/plennegy_data/pepo/2021/238R_Pool1_LR/reference_genomes/c39/bams -v /scratch/gw/genome-whisperer/
+negy_data_pepo_2021_238R_Pool1_LR_reference_genomes_c39_bams-c1c43fee642d4fdf:/scratch/gw/genome-whisperer/negy_data_pepo_2021_238R_Pool1_LR_reference_genomes_c39_bams-c1c43fee642d4fdf --workdir /scratch/gw/ge
+nome-whisperer/negy_data_pepo_2021_238R_Pool1_LR_reference_genomes_c39_bams-c1c43fee642d4fdf nvcr.io/nvidia/clara/clara-parabricks:4.8.0-1 pbrun minimap2 --ref /data/genomes/pepo/C39/assembly/Cpepo_C39_genome.
+fa --in-fq /data/plennegy_data/pepo/2021/238R_Pool1_LR/clean_reads/238R_Pool_1.fastq.gz --out-bam /data/plennegy_data/pepo/2021/238R_Pool1_LR/reference_genomes/c39/bams/238R_Pool1_LR.sorted.partial.bam --prese
+t map-pbmm2 --read-group-sm 238R_Pool1_LR --read-group-lb 238R_Pool1_LR_1 --read-group-pl PACBIO --read-group-id-prefix 238R_Pool1_LR --tmp-dir /scratch/gw/genome-whisperer/negy_data_pepo_2021_238R_Pool1_LR_re
+ference_genomes_c39_bams-c1c43fee642d4fdf --num-gpus 1
+
+[238R_Pool2_LR] Alignment failed: minimap2 (long reads) on the GPU: docker: exit status 255: [PB Info 2026-Dec-10 10:35:30] ------------------------------------------------------------------------------
+[PB Info 2026-Dec-10 10:35:30] ||                 Parabricks accelerated Genomics Pipeline                 ||
+[PB Info 2026-Dec-10 10:35:30] ||                              Version 4.8.0-1                             ||
+[PB Info 2026-Dec-10 10:35:30] ||                                 minimap2                                 ||
+[PB Info 2026-Dec-10 10:35:30] ------------------------------------------------------------------------------
+[PB Info 2026-Dec-10 10:35:36] -------------------------------------
+[PB Info 2026-Dec-10 10:35:36] Elapsed-Minutes  Processed-Reads
+[PB Info 2026-Dec-10 10:35:36] -------------------------------------
+[PB Info 2026-Dec-10 10:35:36]       0.0                     0
+[PB Info 2026-Dec-10 10:35:42]       0.1                     0
+[PB Info 2026-Dec-10 10:35:48]       0.2                     0
+[PB Info 2026-Dec-10 10:35:54]       0.3                  1000
+[PB Info 2026-Dec-10 10:36:00]       0.4                 29000
+[PB Info 2026-Dec-10 10:36:06]       0.5                 35000
+[PB Info 2026-Dec-10 10:36:12]       0.6                 57000
+[PB Info 2026-Dec-10 10:36:18]       0.7                 99000
+[PB Info 2026-Dec-10 10:36:24]       0.8                115000
+[PB Info 2026-Dec-10 10:36:30]       0.9                128000
+[PB Info 2026-Dec-10 10:36:36]       1.0                169000
+[PB Info 2026-Dec-10 10:36:42]       1.1                192000
+[PB Info 2026-Dec-10 10:36:48]       1.2                209000
+[PB Info 2026-Dec-10 10:36:54]       1.3                242000
+[PB Info 2026-Dec-10 10:37:00]       1.4                266000
+[PB Info 2026-Dec-10 10:37:06]       1.5                284000
+[PB Info 2026-Dec-10 10:37:12]       1.6                320000
+[PB Info 2026-Dec-10 10:37:18]       1.7                343000
+[PB Info 2026-Dec-10 10:37:24]       1.8                369000
+[PB Info 2026-Dec-10 10:37:30]       1.9                396000
+[PB Info 2026-Dec-10 10:37:36]       2.0                417000
+[PB Info 2026-Dec-10 10:37:42]       2.1                434000
+[PB Info 2026-Dec-10 10:37:48]       2.2                468000
+[PB Info 2026-Dec-10 10:37:54]       2.3                491000
+[PB Info 2026-Dec-10 10:38:01]       2.4                512000
+[PB Info 2026-Dec-10 10:38:07]       2.5                537000
+[PB Info 2026-Dec-10 10:38:13]       2.6                564000
+[PB Info 2026-Dec-10 10:38:19]       2.7                590000
+[PB Info 2026-Dec-10 10:38:25]       2.8                615000
+[PB Info 2026-Dec-10 10:38:31]       2.9                640000
+[PB Info 2026-Dec-10 10:38:37]       3.0                664000
+[PB Info 2026-Dec-10 10:38:43]       3.1                686000
+[PB Info 2026-Dec-10 10:38:49]       3.2                713000
+[PB Info 2026-Dec-10 10:38:55]       3.3                737000
+[PB Info 2026-Dec-10 10:39:01]       3.4                762000
+[PB Info 2026-Dec-10 10:39:07]       3.5                763000
+[PB Info 2026-Dec-10 10:39:13]       3.6                783000
+[PB Info 2026-Dec-10 10:39:19]       3.7                810000
+[PB Info 2026-Dec-10 10:39:25]       3.8                842000
+[PB Info 2026-Dec-10 10:39:31]       3.9                869000
+[PB Info 2026-Dec-10 10:39:37]       4.0                888000
+[PB Info 2026-Dec-10 10:39:43]       4.1                894000
+[PB Info 2026-Dec-10 10:39:49]       4.2                922000
+[PB Info 2026-Dec-10 10:39:55]       4.3                947000
+[PB Info 2026-Dec-10 10:40:01]       4.4                977000
+[PB Info 2026-Dec-10 10:40:07]       4.5               1003000
+[PB Info 2026-Dec-10 10:40:13]       4.6               1012000
+[PB Info 2026-Dec-10 10:40:19]       4.7               1030000
+[PB Info 2026-Dec-10 10:40:25]       4.8               1050000
+[PB Info 2026-Dec-10 10:40:31]       4.9               1067000
+[PB Info 2026-Dec-10 10:40:37]       5.0               1090000
+[PB Info 2026-Dec-10 10:40:43]       5.1               1122000
+[PB Info 2026-Dec-10 10:40:49]       5.2               1138000
+[PB Info 2026-Dec-10 10:40:55]       5.3               1160000
+[PB Info 2026-Dec-10 10:41:01]       5.4               1179000
+[PB Info 2026-Dec-10 10:41:07]       5.5               1188000
+[PB Info 2026-Dec-10 10:41:13]       5.6               1205000
+[238R_Pool2_LR] failed: minimap2 (long reads) on the GPU: docker: exit status 255: [PB Info 2026-Dec-10 10:35:30] ------------------------------------------------------------------------------
+[PB Info 2026-Dec-10 10:35:30] ||                 Parabricks accelerated Genomics Pipeline                 ||
+[PB Info 2026-Dec-10 10:35:30] ||                              Version 4.8.0-1                             ||
+[PB Info 2026-Dec-10 10:35:30] ||                                 minimap2                                 ||
+[PB Info 2026-Dec-10 10:35:30] ------------------------------------------------------------------------------
+[PB Info 2026-Dec-10 10:35:36] -------------------------------------
+[PB Info 2026-Dec-10 10:35:36] Elapsed-Minutes  Processed-Reads
+[PB Info 2026-Dec-10 10:35:36] -------------------------------------
+[PB Info 2026-Dec-10 10:35:36]       0.0                     0
+[PB Info 2026-Dec-10 10:35:42]       0.1                     0
+[PB Info 2026-Dec-10 10:35:48]       0.2                     0
+[PB Info 2026-Dec-10 10:35:54]       0.3                  1000
+[PB Info 2026-Dec-10 10:36:00]       0.4                 29000
+[PB Info 2026-Dec-10 10:36:06]       0.5                 35000
+[PB Info 2026-Dec-10 10:36:12]       0.6                 57000
+[PB Info 2026-Dec-10 10:36:18]       0.7                 99000
+[PB Info 2026-Dec-10 10:36:24]       0.8                115000
+[PB Info 2026-Dec-10 10:36:30]       0.9                128000
+[PB Info 2026-Dec-10 10:36:36]       1.0                169000
+[PB Info 2026-Dec-10 10:36:42]       1.1                192000
+[PB Info 2026-Dec-10 10:36:48]       1.2                209000
+[PB Info 2026-Dec-10 10:36:54]       1.3                242000
+[PB Info 2026-Dec-10 10:37:00]       1.4                266000
+[PB Info 2026-Dec-10 10:37:06]       1.5                284000
+[PB Info 2026-Dec-10 10:37:12]       1.6                320000
+[PB Info 2026-Dec-10 10:37:18]       1.7                343000
+[PB Info 2026-Dec-10 10:37:24]       1.8                369000
+[PB Info 2026-Dec-10 10:37:30]       1.9                396000
+[PB Info 2026-Dec-10 10:37:36]       2.0                417000
+[PB Info 2026-Dec-10 10:37:42]       2.1                434000
+[PB Info 2026-Dec-10 10:37:48]       2.2                468000
+[PB Info 2026-Dec-10 10:37:54]       2.3                491000
+[PB Info 2026-Dec-10 10:38:01]       2.4                512000
+[PB Info 2026-Dec-10 10:38:07]       2.5                537000
+[PB Info 2026-Dec-10 10:38:13]       2.6                564000
+[PB Info 2026-Dec-10 10:38:19]       2.7                590000
+[PB Info 2026-Dec-10 10:38:25]       2.8                615000
+[PB Info 2026-Dec-10 10:38:31]       2.9                640000
+[PB Info 2026-Dec-10 10:38:37]       3.0                664000
+[PB Info 2026-Dec-10 10:38:43]       3.1                686000
+[PB Info 2026-Dec-10 10:38:49]       3.2                713000
+[PB Info 2026-Dec-10 10:38:55]       3.3                737000
+[PB Info 2026-Dec-10 10:39:01]       3.4                762000
+[PB Info 2026-Dec-10 10:39:07]       3.5                763000
+[PB Info 2026-Dec-10 10:39:13]       3.6                783000
+[PB Info 2026-Dec-10 10:39:19]       3.7                810000
+[PB Info 2026-Dec-10 10:39:25]       3.8                842000
+[PB Info 2026-Dec-10 10:39:31]       3.9                869000
+[PB Info 2026-Dec-10 10:39:37]       4.0                888000
+[PB Info 2026-Dec-10 10:39:43]       4.1                894000
+[PB Info 2026-Dec-10 10:39:49]       4.2                922000
+[PB Info 2026-Dec-10 10:39:55]       4.3                947000
+[PB Info 2026-Dec-10 10:40:01]       4.4                977000
+[PB Info 2026-Dec-10 10:40:07]       4.5               1003000
+[PB Info 2026-Dec-10 10:40:13]       4.6               1012000
+[PB Info 2026-Dec-10 10:40:19]       4.7               1030000
+[PB Info 2026-Dec-10 10:40:25]       4.8               1050000
+[PB Info 2026-Dec-10 10:40:31]       4.9               1067000
+[PB Info 2026-Dec-10 10:40:37]       5.0               1090000
+[PB Info 2026-Dec-10 10:40:43]       5.1               1122000
+[PB Info 2026-Dec-10 10:40:49]       5.2               1138000
+[PB Info 2026-Dec-10 10:40:55]       5.3               1160000
+[PB Info 2026-Dec-10 10:41:01]       5.4               1179000
+[PB Info 2026-Dec-10 10:41:07]       5.5               1188000
+[PB Info 2026-Dec-10 10:41:13]       5.6               1205000
+fro[238R_Pool1_LR] Alignment done: /data/plennegy_data/pepo/2021/238R_Pool1_LR/reference_genomes/c39/bams/238R_Pool1_LR.sorted.bam
+[238R_Pool1_LR] Marking duplicates: sorted.bam ’ rgmd.bam ...
+
+-------------------------------------------------------------------
+Running: gatk --java-options "-Xms2g -Xmx7g -Djava.io.tmpdir=/scratch/gw/genome-whisperer/negy_data_pepo_2021_238R_Pool1_LR_reference_genomes_c39_bams-c1c43fee642d4fdf" MarkDuplicates -R /data/genomes/pepo/C39
+/assembly/Cpepo_C39_genome.fa -I /data/plennegy_data/pepo/2021/238R_Pool1_LR/reference_genomes/c39/bams/238R_Pool1_LR.sorted.bam -O /data/plennegy_data/pepo/2021/238R_Pool1_LR/reference_genomes/c39/bams/238R_P
+ool1_LR.RGMD.bam -M /data/plennegy_data/pepo/2021/238R_Pool1_LR/reference_genomes/c39/bams/238R_Pool1_LR.RGMD.metrics.txt --TMP_DIR /scratch/gw/genome-whisperer/negy_data_pepo_2021_238R_Pool1_LR_reference_geno
+mes_c39_bams-c1c43fee642d4fdf --VERBOSITY INFO
+------------------------------------------------------------------
+
+[238R_Pool1_LR] Duplicate marking done: /data/plennegy_data/pepo/2021/238R_Pool1_LR/reference_genomes/c39/bams/238R_Pool1_LR.RGMD.bam
+[238R_Pool1_LR] Step 2/4: convert_rgmd_bam
+[238R_Pool1_LR] Converting rgmd.bam ’ rgmd.cram ...
+
+-------------------------------------------------------------------
+Running: samtools view -@ 4 -T /data/genomes/pepo/C39/assembly/Cpepo_C39_genome.fa -C --output-fmt cram,version=3.0 -o /data/plennegy_data/pepo/2021/238R_Pool1_LR/reference_genomes/c39/bams/238R_Pool1_LR.RGMD.
+cram.partial /data/plennegy_data/pepo/2021/238R_Pool1_LR/reference_genomes/c39/bams/238R_Pool1_LR.RGMD.bam ...
+------------------------------------------------------------------
+
+[238R_Pool1_LR] rgmd.cram created: /data/plennegy_data/pepo/2021/238R_Pool1_LR/reference_genomes/c39/bams/238R_Pool1_LR.RGMD.cram
+[238R_Pool1_LR] Step 3/4: index_rgmd_cram
+[238R_Pool1_LR] Indexing rgmd.cram: /data/plennegy_data/pepo/2021/238R_Pool1_LR/reference_genomes/c39/bams/238R_Pool1_LR.RGMD.cram ...
+
+-------------------------------------------------------------------
+Running: samtools index -@ 4 -o /data/plennegy_data/pepo/2021/238R_Pool1_LR/reference_genomes/c39/bams/238R_Pool1_LR.RGMD.cram.crai.partial /data/plennegy_data/pepo/2021/238R_Pool1_LR/reference_genomes/c39/bam
+s/238R_Pool1_LR.RGMD.cram
+------------------------------------------------------------------
+
+[238R_Pool1_LR] rgmd.cram indexed successfully
+[238R_Pool1_LR] Step 4/4: cleanup
+[238R_Pool1_LR] Cleaning up intermediate files in /data/plennegy_data/pepo/2021/238R_Pool1_LR/reference_genomes/c39/bams ...
+[238R_Pool1_LR] Cleanup done
+[238R_Pool1_LR] All steps complete ÿ
+[238R_Pool1_LR] done
+
+Processed successfully: 1
+Successful samples: 238R_Pool1_LR
+Failed:                1
+Failed samples:        238R_Pool2_LR
+2026/12/10 10:59:51 AlignReads failed: 1 sample(s) did not complete (failed: 1, scan failures: 0)
+godwin.mafireyi@plennegybfx:~/tools/genome-whisperer$

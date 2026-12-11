@@ -227,7 +227,7 @@ func CreateCustomDb(ref, prot, cds, species, gff, version string) error {
 		seqs += ".gz"
 	}
 	fmt.Printf("Copying %s -> %s ...\n", ref, seqs)
-	if cErr := CopyFile(ref, seqs); cErr != nil {
+	if cErr := copyForSnpEff(ref, seqs); cErr != nil {
 		return cErr
 	}
 
@@ -271,7 +271,7 @@ func CreateCustomDb(ref, prot, cds, species, gff, version string) error {
 		} else {
 			fmt.Printf("Copied %s -> %s\n", gff, staged)
 		}
-	} else if cErr := CopyFile(gff, staged); cErr != nil {
+	} else if cErr := copyForSnpEff(gff, staged); cErr != nil {
 		return cErr
 	} else {
 		fmt.Printf("Copied %s -> %s\n", gff, staged)

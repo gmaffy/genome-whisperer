@@ -284,7 +284,7 @@ func TestGeneSpaceEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(xr) != 6 || xr[0][0] != "Gene" || xr[1][0] != "mlo" || xr[1][len(xr[1])-2] != "A" {
+	if len(xr) != 6 || xr[0][0] != "Gene" || xr[1][0] != "mlo" || xr[1][len(xr[1])-1] != "A" {
 		t.Errorf("unexpected sheet contents: %v", xr[:2])
 	}
 	if filepath.Base(path) != "GeneSpace_1_0-20000.xlsx" {
@@ -650,31 +650,6 @@ func TestPrgSubjectCoverageAndMinLength(t *testing.T) {
 
 func ptr(h PrgHit) *PrgHit { return &h }
 
-func TestClassifyGT(t *testing.T) {
-	cases := []struct {
-		gt, ref, want string
-	}{
-		{"A/A", "A", "REF"},
-		{"0/0", "A", "REF"},
-		{"0|0", "A", "REF"},
-		{"A/G", "A", "HET"},
-		{"0/1", "A", "HET"},
-		{"1|0", "A", "HET"},
-		{"G/G", "A", "ALT"},
-		{"1/1", "A", "ALT"},
-		{"ATG/A", "ATG", "HET"},
-		{"A/A", "ATG", "ALT"},
-		{"./.", "A", "MISS"},
-		{".", "A", "MISS"},
-		{"", "A", "MISS"},
-	}
-	for _, c := range cases {
-		if got := classifyGT(c.gt, c.ref); got != c.want {
-			t.Errorf("classifyGT(%q, %q) = %q, want %q", c.gt, c.ref, got, c.want)
-		}
-	}
-}
-
 func TestTopVariantFieldsVariantsSheetAndTSV(t *testing.T) {
 	dir := t.TempDir()
 	gff := write(t, dir, "a.gff3", strings.Join([]string{
@@ -709,8 +684,8 @@ func TestTopVariantFieldsVariantsSheetAndTSV(t *testing.T) {
 	if nlr.Chrom != "Chr04" || nlr.TopPos != 1500 || nlr.TopAllele != "T" || nlr.TopAAChange != "p.Arg312Cys" {
 		t.Errorf("nlr top variant fields wrong: %+v", nlr)
 	}
-	if len(nlr.ConcordantVariants) != 2 || nlr.ConcordantVariants[0].POS != 1500 || nlr.ConcordantVariants[1].POS != 1200 {
-		t.Errorf("nlr concordant variants should be ordered missense (1500) then intron (1200), got %+v", nlr.ConcordantVariants)
+	if nlr.NumConcordant != 2 {
+		t.Errorf("nlr concordant variants = %d, want 2", nlr.NumConcordant)
 	}
 	prom := byGene["prom"]
 	// Numeric 1/1 on G->A resolves to nucleotide allele "A"; upstream must not inherit other gene's AA change.
@@ -722,69 +697,18 @@ func TestTopVariantFieldsVariantsSheetAndTSV(t *testing.T) {
 		t.Errorf("quiet should have empty top variant fields: %+v", quiet)
 	}
 
-	// Verify Excel workbook sheets: GeneSpace, Concordant Variants, Legend.
-	f, err := excelize.OpenFile(xlsxPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer f.Close()
-
-	gsRows, err := f.GetRows("GeneSpace")
-	if err != nil {
-		t.Fatal(err)
-	}
-	hdrIdx := map[string]int{}
-	for i, h := range gsRows[0] {
-		hdrIdx[h] = i
-	}
-	for _, wantCol := range []string{"Chrom", "Start", "Stop", "Top variant POS", "Resistant allele", "AA change"} {
-		if _, ok := hdrIdx[wantCol]; !ok {
-			t.Fatalf("GeneSpace sheet missing column %q (got %v)", wantCol, gsRows[0])
-		}
-	}
-	// Row 1 is nlr (Tier A).
-	if gsRows[1][hdrIdx["Gene"]] != "nlr" ||
-		gsRows[1][hdrIdx["Chrom"]] != "Chr04" ||
-		gsRows[1][hdrIdx["Top variant POS"]] != "1500" ||
-		gsRows[1][hdrIdx["Resistant allele"]] != "T" ||
-		gsRows[1][hdrIdx["AA change"]] != "p.Arg312Cys" {
-		t.Errorf("unexpected nlr Excel row: %v", gsRows[1])
-	}
-
-	varRows, err := f.GetRows("Concordant Variants")
-	if err != nil {
-		t.Fatalf("Concordant Variants sheet missing: %v", err)
-	}
-	// Header + 2 nlr variants + 1 prom variant = 4 rows.
-	if len(varRows) != 4 {
-		t.Fatalf("Concordant Variants rows = %d, want 4 (%v)", len(varRows), varRows)
-	}
-	wantVarTail := []string{"R1.GT", "R2.GT", "S1.GT", "S2.GT"}
-	gotTail := varRows[0][len(varRows[0])-4:]
-	for i := range wantVarTail {
-		if gotTail[i] != wantVarTail[i] {
-			t.Errorf("Concordant Variants GT header tail = %v, want %v", gotTail, wantVarTail)
-			break
-		}
-	}
-	if varRows[1][0] != "nlr" || varRows[1][3] != "1500" || varRows[1][11] != "p.Arg312Cys" || varRows[1][13] != "T/T" {
-		t.Errorf("unexpected first Concordant Variants row: %v", varRows[1])
-	}
-
-	// Verify companion TSV exists and matches GeneSpace sheet.
+	// The companion TSV has the GeneSpace sheet's columns.
 	tsvPath := strings.TrimSuffix(xlsxPath, ".xlsx") + ".tsv"
 	rawTSV, err := os.ReadFile(tsvPath)
 	if err != nil {
 		t.Fatalf("companion TSV missing at %s: %v", tsvPath, err)
 	}
 	tsvLines := strings.Split(strings.TrimSpace(string(rawTSV)), "\n")
-	if len(tsvLines) != 4 {
-		t.Fatalf("TSV lines = %d, want 4", len(tsvLines))
+	if len(tsvLines) != 4 || tsvLines[0] != strings.Join(excelHeaders, "\t") {
+		t.Fatalf("TSV = %q", tsvLines)
 	}
-	tsvRow1 := strings.Split(tsvLines[1], "\t")
-	if tsvRow1[hdrIdx["Gene"]] != "nlr" || tsvRow1[hdrIdx["Top variant POS"]] != "1500" ||
-		tsvRow1[hdrIdx["Resistant allele"]] != "T" || tsvRow1[hdrIdx["AA change"]] != "p.Arg312Cys" {
-		t.Errorf("unexpected TSV row 1: %v", tsvRow1)
+	if !strings.HasPrefix(tsvLines[1], "nlr\tChr04\t1000\t2000\t") {
+		t.Errorf("unexpected TSV row 1: %q", tsvLines[1])
 	}
 }
 

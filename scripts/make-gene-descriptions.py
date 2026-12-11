@@ -18,7 +18,7 @@ gene- / rna- prefixes). Several descriptions for one ID are joined with "; ".
 
 Each genome below names its GFF and description source: a 2-column file, a
 Phytozome defline / annotation_info file, an Excel sheet, a UniProt-style
-3-column file, Ensembl protein FASTA headers, NCBI GFF product= values, or an
+3-column file, Ensembl protein FASTA headers, NCBI GFF product= or note= values, or an
 InterPro / InterProScan table. Source IDs are matched to the GFF's ID, Name,
 gene_id or transcript_id, also without a gene:/transcript:/gene-/rna- prefix,
 a Phytozome .v1.0 / .ITAG5.0 suffix, or a .p1 peptide suffix. Rows whose ID is
@@ -176,6 +176,16 @@ def interpro_list(p):   # id, count, "IPR013057; description", ...
                 yield f[0], x.split(';', 1)[1]
 
 
+def gff_note(p):       # GFF gene note= (DHW30006: "desc (v1_id:...,v2_id:...)")
+    for l in op(p):
+        f = l.rstrip('\n').split('\t')
+        if len(f) < 9 or f[2] != 'gene':
+            continue
+        a = attrs(f[8])
+        if a.get('ID') and a.get('note'):
+            yield a['ID'], re.sub(r'\s*\(v1_id:[^)]*\)\s*$', '', a['note'])
+
+
 def at(fn, name):
     return lambda a: fn(os.path.join(a, name))
 
@@ -191,6 +201,9 @@ def chain(*srcs):
 GENOMES = {
     'beans/v1.0': (['Pvulgaris_218_v1.0.gene.gff3.gz'],
                    at(annotation_info('arabi-defline'), 'Pvulgaris_218_v1.0.annotation_info.txt')),
+    'beans/v2.1': (['Pvulgaris_442_v2.1.gene.gff3.gz'],
+                   chain((defline, 'Pvulgaris_442_v2.1.P14.defline.txt.gz'),
+                         (annotation_info('Best-hit-arabi-defline'), 'Pvulgaris_442_v2.1.P14.annotation_info.txt.gz'))),
     'cabbage/Boleraceacapitata_446_v1.0': (['Boleraceacapitata_446_v1.0.gene.gff3.gz'],
                    chain((defline, 'Boleraceacapitata_446_v1.0.defline.txt'),
                          (annotation_info('arabi-defline'), 'Boleraceacapitata_446_v1.0.annotation_info.txt'))),
@@ -207,6 +220,7 @@ GENOMES = {
     'melon/v4': (['DHL92_v4.gff3.gz'], at(two_col, 'DHL92_gene_description_v4.txt.gz')),
     'moschata/v1': (['Cmoschata_v1.gff3'], at(two_col, 'Cmoschata_gene_description_v1.txt')),
     'moschata/v2': (['Cmoschata_Rifu_v2.gff3'], at(two_col, 'Cmoschata_Rifu_v2_anno.txt')),
+    'onion/DHW30006': (['DHW30006.final.gff3'], at(gff_note, 'DHW30006.final.gff3')),
     'pepo/C39': (['Cpepo_C39.gff3'], at(xlsx, 'Cpepo_C39_anno.xlsx')),
     'pepo/v4.1': (['Cpepo_v4.1.gff3'], at(two_col, 'Cpepo_gene_description_v4.1.txt')),
     'pepper/Chitepin_v2.0': (['Capsicum.annuum.var.glabriusculum_Chiltepin_v2.0.genes.gff.gz'],

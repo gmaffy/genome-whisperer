@@ -25,8 +25,17 @@ Each gene is scored on two independent axes and given a tier:
   A lead candidate · B strong · C plausible · D positional only
 
 Input is a superVCF table (from CreateSuperVcf / VariantAnnotation or GoBSAseq).
-Output is GeneSpace_<chrom>_<start>-<stop>.xlsx (GeneSpace, Concordant Variants,
-and Legend sheets) plus GeneSpace_<chrom>_<start>-<stop>.tsv in --out-dir.
+Output in --out-dir is GeneSpace_<chrom>_<start>-<stop>.xlsx with three sheets:
+
+  GeneSpace  one row per gene: PRG hit, description, # Variants, # Sig SNPs,
+             # ResNotSus (DOM), # SusNotRes (REC) and Tier
+  Variants   every variant in the window with genotypes as coloured one-letter
+             codes (as MarkerDesignPipeline's FORMATED.COLOURED), snpEff, PRG and
+             description columns, and CANDIDATE_MARKER = YES for variants whose
+             concordance reaches --min-concordance
+  Legend     tiers, scores, columns and genotype colours
+
+plus GeneSpace_<chrom>_<start>-<stop>.tsv with the GeneSpace sheet's columns.
 
 With --genomes-dir, --species and --ref-version the GFF3, gene descriptions and
 PRG hits are the genome's standard files; flags given still win.`,

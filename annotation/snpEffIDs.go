@@ -272,6 +272,29 @@ func headerTranscriptID(header string, aliases map[string]txAlias) (id string, o
 
 // createMaybeGz creates dst, gzip-compressed when it ends in .gz. The returned
 // close function flushes and closes every layer and reports the first error.
+// copyForSnpEff copies src to dst. A gzipped src is decompressed and written
+// again as a single-member gzip, because snpEff reads only the first member of
+// a multi-member (bgzip) file; see stageGff.
+func copyForSnpEff(src, dst string) error {
+	if !strings.HasSuffix(src, ".gz") {
+		return CopyFile(src, dst)
+	}
+	rc, err := openMaybeGz(src)
+	if err != nil {
+		return fmt.Errorf("opening %s: %w", src, err)
+	}
+	defer rc.Close()
+	bw, closeAll, err := createMaybeGz(dst)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(bw, rc); err != nil {
+		closeAll()
+		return fmt.Errorf("copying %s: %w", src, err)
+	}
+	return closeAll()
+}
+
 func createMaybeGz(dst string) (*bufio.Writer, func() error, error) {
 	out, err := os.Create(dst)
 	if err != nil {
@@ -326,11 +349,37 @@ func rewriteParents(attrs string, rename map[string]string) (string, bool) {
 	return strings.Join(parts, ";"), changed
 }
 
+// gffNeedsVersionHeader reports whether a GFF3 opens with a comment line that
+// is not ##gff-version. snpEff (5.4c) then reads no features at all ("0
+// markers added"), as with GWH GFFs that start with #OriSeqID= lines; a file
+// that opens with ##gff-version or with a feature line reads fine.
+func gffNeedsVersionHeader(path string) (bool, error) {
+	rc, err := openMaybeGz(path)
+	if err != nil {
+		return false, fmt.Errorf("opening %s: %w", path, err)
+	}
+	defer rc.Close()
+	first, err := bufio.NewReader(rc).ReadString('\n')
+	if err != nil && err != io.EOF {
+		return false, fmt.Errorf("reading %s: %w", path, err)
+	}
+	return strings.HasPrefix(first, "#") && !strings.HasPrefix(first, "##gff-version"), nil
+}
+
 // stageGff copies a GFF3 into the snpEff data directory, pointing every
-// Parent= at snpEff's name for the parent. With nothing to rename it is a
-// byte-for-byte copy.
+// Parent= at snpEff's name for the parent, and putting ##gff-version 3 first
+// when the file opens with another comment (see gffNeedsVersionHeader). With
+// neither to do it is a byte-for-byte copy.
 func stageGff(src, dst string, idx *gffIndex) (rewritten int, err error) {
-	if len(idx.parentRename) == 0 {
+	addHeader, err := gffNeedsVersionHeader(src)
+	if err != nil {
+		return 0, err
+	}
+	// A byte-for-byte copy is only safe for plain text. snpEff stops reading a
+	// multi-member gzip (bgzip, as the standard annotation files are) after the
+	// first block, so a copied .gz builds a database from the first ~64 KB of
+	// the GFF: a few hundred markers out of the whole genome, and no error.
+	if len(idx.parentRename) == 0 && !addHeader && !strings.HasSuffix(src, ".gz") {
 		return 0, CopyFile(src, dst)
 	}
 	rc, err := openMaybeGz(src)
@@ -341,6 +390,12 @@ func stageGff(src, dst string, idx *gffIndex) (rewritten int, err error) {
 	bw, closeAll, err := createMaybeGz(dst)
 	if err != nil {
 		return 0, err
+	}
+	if addHeader {
+		if _, wErr := bw.WriteString("##gff-version 3\n"); wErr != nil {
+			closeAll()
+			return 0, wErr
+		}
 	}
 
 	sc := bufio.NewScanner(rc)

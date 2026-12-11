@@ -533,6 +533,16 @@ type Variant struct {
 	AAChange     string // SNPEFF_AMINO_ACID_CHANGE (when present)
 	ResGTs       []string
 	SusGTs       []string
+
+	// ResNotSus and SusNotRes are MarkerDesignPipeline's exact splits on
+	// one-letter codes: RES_NOT_SUS (resistance dominant) and SUS_NOT_RES
+	// (resistance recessive). See codeSplits.
+	ResNotSus bool
+	SusNotRes bool
+	// Row is the full variant table row, for the Variants sheet.
+	Row []string
+
+	idx int // position in the table read, for caching tests
 }
 
 func cleanAnnField(s string) string {
@@ -546,10 +556,10 @@ func cleanAnnField(s string) string {
 // readVariants reads the variants on chrom within [start, stop] from a superVCF
 // table, sorted by position. Sample lists are validated against the header up
 // front so only the requested R and S genotypes are retained in memory.
-func readVariants(path, chrom string, start, stop int, resLines, susLines []string) ([]Variant, []string, []string, error) {
+func readVariants(path, chrom string, start, stop int, resLines, susLines []string) ([]Variant, []string, []string, []string, error) {
 	f, err := openMaybeGzip(path)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("opening variant table: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("opening variant table: %w", err)
 	}
 	defer f.Close()
 
@@ -561,7 +571,7 @@ func readVariants(path, chrom string, start, stop int, resLines, susLines []stri
 
 	header, err := r.Read()
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("reading header: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("reading header: %w", err)
 	}
 	header = slices.Clone(header)
 	if len(header) > 0 {
@@ -581,7 +591,7 @@ func readVariants(path, chrom string, start, stop int, resLines, susLines []stri
 	}
 	chromIdx, posIdx := col("CHROM"), col("POS")
 	if chromIdx < 0 || posIdx < 0 {
-		return nil, nil, nil, fmt.Errorf("variant table missing required columns (CHROM, POS)")
+		return nil, nil, nil, nil, fmt.Errorf("variant table missing required columns (CHROM, POS)")
 	}
 	refIdx, altIdx := col("REF"), col("ALT")
 	annAlleleIdx := col("SNPEFF_ALLELE")
@@ -598,12 +608,12 @@ func readVariants(path, chrom string, start, stop int, resLines, susLines []stri
 		}
 	}
 	if len(gtCols) == 0 {
-		return nil, nil, nil, fmt.Errorf("variant table has no <sample>.GT columns")
+		return nil, nil, nil, nil, fmt.Errorf("variant table has no <sample>.GT columns")
 	}
 
 	resCols, susCols, err := validateSampleGroups(resLines, susLines, gtCols)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	resIdx := make([]int, len(resCols))
 	for i, c := range resCols {
@@ -628,7 +638,7 @@ func readVariants(path, chrom string, start, stop int, resLines, susLines []stri
 			break
 		}
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("reading row: %w", err)
+			return nil, nil, nil, nil, fmt.Errorf("reading row: %w", err)
 		}
 		if field(row, chromIdx) != chrom {
 			continue
@@ -645,10 +655,13 @@ func readVariants(path, chrom string, start, stop int, resLines, susLines []stri
 		for k, idx := range susIdx {
 			susGTs[k] = field(row, idx)
 		}
+		ref, alt := strings.TrimSpace(field(row, refIdx)), strings.TrimSpace(field(row, altIdx))
+		sc := newSiteCodes(ref, alt)
+		resCodes, susCodes := sc.codesOf(resGTs), sc.codesOf(susGTs)
 		out = append(out, Variant{
 			POS:          pos,
-			REF:          strings.TrimSpace(field(row, refIdx)),
-			ALT:          strings.TrimSpace(field(row, altIdx)),
+			REF:          ref,
+			ALT:          alt,
 			AnnAllele:    cleanAnnField(field(row, annAlleleIdx)),
 			Effect:       cleanAnnField(field(row, effIdx)),
 			Impact:       cleanAnnField(field(row, impIdx)),
@@ -657,10 +670,14 @@ func readVariants(path, chrom string, start, stop int, resLines, susLines []stri
 			AAChange:     cleanAnnField(field(row, aaIdx)),
 			ResGTs:       resGTs,
 			SusGTs:       susGTs,
+			ResNotSus:    codeSplits(susCodes, resCodes),
+			SusNotRes:    codeSplits(resCodes, susCodes),
+			Row:          slices.Clone(row),
+			idx:          len(out),
 		})
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].POS < out[j].POS })
-	return out, resCols, susCols, nil
+	return out, header, resCols, susCols, nil
 }
 
 // sampleGTCols maps line names (e.g. "R1", or "R1.GT") to their genotype
@@ -885,6 +902,24 @@ var (
 	upstreamEffects = []string{"UPSTREAM", "UPSTREAM_GENE_VARIANT"}
 )
 
+// nonSigEffects are the effects that do not make a variant a "Sig SNP".
+var nonSigEffects = []string{
+	"UPSTREAM", "UPSTREAM_GENE_VARIANT", "DOWNSTREAM", "DOWNSTREAM_GENE_VARIANT",
+	"INTRON", "INTRON_VARIANT", "INTERGENIC", "INTERGENIC_REGION",
+}
+
+// isSigEffect reports whether a variant's effect is anything other than
+// upstream, downstream, synonymous, intronic or intergenic. An empty effect is
+// not significant.
+func isSigEffect(effect string) bool {
+	for _, p := range splitEffectTerms(effect) {
+		if !slices.Contains(nonSigEffects, p) && !slices.Contains(silentEffects, p) {
+			return true
+		}
+	}
+	return false
+}
+
 func splitEffectTerms(effect string) []string {
 	raw := strings.FieldsFunc(strings.ToUpper(strings.TrimSpace(effect)), func(r rune) bool {
 		return r == '&' || r == '+'
@@ -999,24 +1034,6 @@ func functionScore(prg *PrgHit, strong, weak, tf []string) int {
 	return 0
 }
 
-// ConcordantVariant is one qualifying concordant variant attributed to a gene,
-// exported to the Concordant Variants sheet so users can verify R/S genotypes
-// and move directly to marker design.
-type ConcordantVariant struct {
-	POS          int
-	REF          string
-	ALT          string
-	Concordance  float64
-	Mode         string
-	ResAllele    string
-	Effect       string
-	Impact       string
-	AAChange     string
-	VariantScore int
-	ResGTs       []string
-	SusGTs       []string
-}
-
 // GeneSpaceRow is one gene in the output.
 type GeneSpaceRow struct {
 	Gene        string
@@ -1024,17 +1041,19 @@ type GeneSpaceRow struct {
 	Start, Stop int
 	Strand      string
 
-	NumVariants        int     // gene body + promoter window
-	VariantsPerKb      float64 // gene body only
-	NumConcordant      int
-	BestConcordance    float64 // concordance of the top concordant variant (or best testable when none qualify)
-	BestMode           string  // mode of the top concordant variant
-	TopPos             int     // genomic POS of the top concordant variant (0 when none)
-	TopAllele          string  // allele marking the resistant group at the top concordant variant
-	TopEffect          string  // effect of the top concordant variant
-	TopAAChange        string  // amino-acid change of the top concordant variant (when on this gene/allele)
-	VariantScore       int
-	ConcordantVariants []ConcordantVariant
+	NumVariants     int     // gene body + promoter window
+	NumSig          int     // of those, effect not upstream/downstream/synonymous/intronic/intergenic
+	NumResNotSus    int     // of those, RES_NOT_SUS split (resistance dominant)
+	NumSusNotRes    int     // of those, SUS_NOT_RES split (resistance recessive)
+	VariantsPerKb   float64 // gene body only
+	NumConcordant   int
+	BestConcordance float64 // concordance of the top concordant variant (or best testable when none qualify)
+	BestMode        string  // mode of the top concordant variant
+	TopPos          int     // genomic POS of the top concordant variant (0 when none)
+	TopAllele       string  // allele marking the resistant group at the top concordant variant
+	TopEffect       string  // effect of the top concordant variant
+	TopAAChange     string  // amino-acid change of the top concordant variant (when on this gene/allele)
+	VariantScore    int
 
 	PRG           *PrgHit // nil when no hit
 	Description   string
@@ -1192,6 +1211,15 @@ func scoreGene(g Gene, variants []Variant, minConc float64, promoter int,
 	bestConc := -1.0
 	for _, v := range variants[i:j] {
 		row.NumVariants++
+		if isSigEffect(v.Effect) {
+			row.NumSig++
+		}
+		if v.ResNotSus {
+			row.NumResNotSus++
+		}
+		if v.SusNotRes {
+			row.NumSusNotRes++
+		}
 		upstream := v.POS < g.Start || v.POS > g.Stop
 		if !upstream {
 			bodyVariants++
@@ -1212,7 +1240,7 @@ func scoreGene(g Gene, variants []Variant, minConc float64, promoter int,
 		row.NumConcordant++
 
 		var s int
-		var effLabel, impactLabel, aaChange string
+		var effLabel, aaChange string
 		switch {
 		case upstream:
 			s = impactScore(v.Impact, v.Effect, true)
@@ -1241,7 +1269,6 @@ func scoreGene(g Gene, variants []Variant, minConc float64, promoter int,
 		default:
 			s = impactScore(v.Impact, v.Effect, false)
 			effLabel = v.Effect
-			impactLabel = v.Impact
 			aaChange = v.AAChange
 		}
 
@@ -1257,21 +1284,6 @@ func scoreGene(g Gene, variants []Variant, minConc float64, promoter int,
 			resAllele = resolveAlleleToken(t.Allele, v.REF, alts)
 		}
 
-		row.ConcordantVariants = append(row.ConcordantVariants, ConcordantVariant{
-			POS:          v.POS,
-			REF:          v.REF,
-			ALT:          v.ALT,
-			Concordance:  t.Concordance,
-			Mode:         t.Mode,
-			ResAllele:    resAllele,
-			Effect:       effLabel,
-			Impact:       impactLabel,
-			AAChange:     aaChange,
-			VariantScore: s,
-			ResGTs:       v.ResGTs,
-			SusGTs:       v.SusGTs,
-		})
-
 		if s > row.VariantScore || (s == row.VariantScore && t.Concordance > bestConc+1e-9) || row.NumConcordant == 1 {
 			row.VariantScore = s
 			bestConc = t.Concordance
@@ -1282,17 +1294,6 @@ func scoreGene(g Gene, variants []Variant, minConc float64, promoter int,
 			row.TopAAChange = aaChange
 		}
 	}
-	sort.SliceStable(row.ConcordantVariants, func(a, b int) bool {
-		va, vb := row.ConcordantVariants[a], row.ConcordantVariants[b]
-		switch {
-		case va.VariantScore != vb.VariantScore:
-			return va.VariantScore > vb.VariantScore
-		case va.Concordance != vb.Concordance:
-			return va.Concordance > vb.Concordance
-		default:
-			return va.POS < vb.POS
-		}
-	})
 	if row.NumConcordant > 0 {
 		row.BestConcordance = bestConc
 	} else {
@@ -1398,7 +1399,7 @@ func GeneSpace(opts Options) ([]GeneSpaceRow, string, error) {
 	}
 
 	// Read past the window edges so promoter windows of edge genes are complete.
-	variants, resCols, susCols, vErr := readVariants(opts.VariantTable, opts.Chrom,
+	variants, header, resCols, susCols, vErr := readVariants(opts.VariantTable, opts.Chrom,
 		max(0, opts.Start-opts.PromoterLength), opts.Stop+opts.PromoterLength,
 		opts.ResLines, opts.SusLines)
 	wg.Wait()
@@ -1418,10 +1419,24 @@ func GeneSpace(opts Options) ([]GeneSpaceRow, string, error) {
 		return nil, "", fmt.Errorf("no genes found on %s between %d and %d", opts.Chrom, opts.Start, opts.Stop)
 	}
 
+	// A Tester runs once per variant: its result is shared by every gene the
+	// variant counts toward and by the Variants sheet.
 	var test func(Variant) SNPTest
 	if opts.Tester != nil {
-		test = func(v Variant) SNPTest { return opts.Tester(opts.Chrom, v) }
+		cache := make(map[int]SNPTest, len(variants))
+		test = func(v Variant) SNPTest {
+			if t, ok := cache[v.idx]; ok {
+				return t
+			}
+			t := opts.Tester(opts.Chrom, v)
+			cache[v.idx] = t
+			return t
+		}
 	}
+	// PRG hit and description per gene, transcript and alias ID, for the
+	// Variants sheet when the table has no such columns.
+	idPrg := map[string]*PrgHit{}
+	idDesc := map[string]string{}
 
 	bar := utils.NewBar(int64(len(genes)), "Scoring genes")
 	release := utils.AttachBar(bar)
@@ -1445,6 +1460,14 @@ func GeneSpace(opts Options) ([]GeneSpaceRow, string, error) {
 				prg = &h
 			}
 		}
+		for _, id := range ids {
+			if prg != nil {
+				idPrg[id] = prg
+			}
+			if desc != "" {
+				idDesc[id] = desc
+			}
+		}
 		row := scoreGene(g, variants, opts.MinConcordance, opts.PromoterLength, desc, prg, prof, test)
 		row.Chrom = opts.Chrom
 		rows = append(rows, row)
@@ -1465,7 +1488,41 @@ func GeneSpace(opts Options) ([]GeneSpaceRow, string, error) {
 
 	stem := filepath.Join(opts.OutDir, fmt.Sprintf("GeneSpace_%s_%d-%d", opts.Chrom, opts.Start, opts.Stop))
 	excelPath := stem + ".xlsx"
-	if err := WriteGeneSpaceExcel(rows, prof, excelPath, resCols, susCols); err != nil {
+	// The Variants sheet lists the window itself, not the promoter margin.
+	lo := sort.Search(len(variants), func(i int) bool { return variants[i].POS >= opts.Start })
+	hi := sort.Search(len(variants), func(i int) bool { return variants[i].POS > opts.Stop })
+	inWindow := variants[lo:hi]
+	candidate := make([]bool, len(inWindow))
+	for i, v := range inWindow {
+		var t SNPTest
+		if test != nil {
+			t = test(v)
+		} else {
+			t = testSNP(v.ResGTs, v.SusGTs)
+		}
+		candidate[i] = t.Testable && !math.IsNaN(t.Concordance) && t.Concordance+1e-9 >= opts.MinConcordance
+	}
+	sheet := variantSheetInput{
+		header: header, resCols: resCols, susCols: susCols,
+		variants: inWindow, candidate: candidate,
+		annotation: func(v Variant) (*PrgHit, string) {
+			var prg *PrgHit
+			desc := ""
+			for _, id := range []string{v.GeneName, v.TranscriptID, stripGFFPrefix(v.GeneName), stripGFFPrefix(v.TranscriptID)} {
+				if id == "" {
+					continue
+				}
+				if prg == nil {
+					prg = idPrg[id]
+				}
+				if desc == "" {
+					desc = idDesc[id]
+				}
+			}
+			return prg, desc
+		},
+	}
+	if err := WriteGeneSpaceExcel(rows, prof, excelPath, sheet); err != nil {
 		return nil, "", fmt.Errorf("writing Excel file: %w", err)
 	}
 	tsvPath := stem + ".tsv"
@@ -1478,57 +1535,27 @@ func GeneSpace(opts Options) ([]GeneSpaceRow, string, error) {
 // ─── Excel & TSV export ──────────────────────────────────────────────────────
 
 var excelHeaders = []string{
-	"Gene", "Chrom", "Start", "Stop", "Strand",
-	"# Variants", "Variants/kb", "# Concordant", "Best concordance", "Best mode",
-	"Top variant POS", "Resistant allele", "Top concordant effect", "AA change", "Variant score",
-	"PRG %Identity", "PRG coverage %", "PRG subj coverage %", "PRG E-value",
-	"Gene description", "Matched terms", "TF", "Function score",
-	"Tier", "Tier label",
+	"Gene", "Chrom", "Start", "Stop",
+	"PRG %Identity", "PRG Match/Qlen", "PRG E-value",
+	"Gene description",
+	"# Variants", "# Sig SNPs", "# ResNotSus (DOM)", "# SusNotRes (REC)",
+	"Tier",
 }
 
 func (r GeneSpaceRow) cells() []any {
-	var pi, cov, scov, ev any = "", "", "", ""
+	var pi, ml, ev any = "", "", ""
 	if r.PRG != nil {
 		pi = r.PRG.PercIdent
-		cov = math.Round(r.PRG.Coverage*10) / 10
-		if r.PRG.Slen > 0 || r.PRG.SubjectCoverage > 0 {
-			scov = math.Round(r.PRG.SubjectCoverage*10) / 10
-		}
+		ml = fmt.Sprintf("%d/%d", r.PRG.Length, r.PRG.Qlen)
 		ev = r.PRG.Eval
 	}
-	tf := "N"
-	if r.IsTF {
-		tf = "Y"
-	}
-	var topPos any = ""
-	mode, allele, eff, aa := r.BestMode, r.TopAllele, r.TopEffect, r.TopAAChange
-	if r.NumConcordant == 0 {
-		mode, allele, eff, aa = "-", "", "", ""
-	} else if r.TopPos > 0 {
-		topPos = r.TopPos
-	}
 	return []any{
-		r.Gene, r.Chrom, r.Start, r.Stop, r.Strand,
-		r.NumVariants, r.VariantsPerKb, r.NumConcordant, math.Round(r.BestConcordance*1000) / 1000, mode,
-		topPos, allele, eff, aa, r.VariantScore,
-		pi, cov, scov, ev,
-		r.Description, strings.Join(r.MatchedTerms, "; "), tf, r.FunctionScore,
-		r.Tier.Code, r.Tier.Label,
+		r.Gene, r.Chrom, r.Start, r.Stop,
+		pi, ml, ev,
+		r.Description,
+		r.NumVariants, r.NumSig, r.NumResNotSus, r.NumSusNotRes,
+		r.Tier.Code,
 	}
-}
-
-func classifyGT(gt, ref string) string {
-	a, b, ok := normGT(gt)
-	if !ok {
-		return "MISS"
-	}
-	if a != b {
-		return "HET"
-	}
-	if a == "0" || (ref != "" && a == ref) {
-		return "REF"
-	}
-	return "ALT"
 }
 
 // WriteGeneSpaceTSV writes the sorted GeneSpace summary table to a TSV file
@@ -1588,87 +1615,61 @@ func WriteGeneSpaceTSV(rows []GeneSpaceRow, outPath string) error {
 }
 
 // WriteGeneSpaceExcel writes the rows (already sorted) to a workbook with a
-// GeneSpace summary sheet, a Concordant Variants sheet (with colour-coded
-// diploid R/S genotypes), and a Legend sheet.
-func WriteGeneSpaceExcel(rows []GeneSpaceRow, prof Profile, outPath string, resCols, susCols []string) error {
+// GeneSpace summary sheet, a Variants sheet (every variant in the window, in
+// MarkerDesignPipeline's FORMATED.COLOURED layout, with CANDIDATE_MARKER) and
+// a Legend sheet.
+func WriteGeneSpaceExcel(rows []GeneSpaceRow, prof Profile, outPath string, vars variantSheetInput) error {
 	f := excelize.NewFile()
 	defer f.Close()
 
-	newStyle := func(s *excelize.Style) (int, error) { return f.NewStyle(s) }
 	border := []excelize.Border{
 		{Type: "left", Color: "CCCCCC", Style: 1},
 		{Type: "right", Color: "CCCCCC", Style: 1},
 		{Type: "top", Color: "CCCCCC", Style: 1},
 		{Type: "bottom", Color: "CCCCCC", Style: 1},
 	}
-	headerStyle, err := newStyle(&excelize.Style{
-		Font:      &excelize.Font{Bold: true, Color: "FFFFFF", Family: "Arial", Size: 10},
-		Fill:      excelize.Fill{Type: "pattern", Pattern: 1, Color: []string{"1F3864"}},
-		Alignment: &excelize.Alignment{Horizontal: "center", Vertical: "center", WrapText: true},
-		Border:    border,
-	})
+	headerFill := func(hex string) (int, error) {
+		return f.NewStyle(&excelize.Style{
+			Font:      &excelize.Font{Bold: true, Color: "FFFFFF", Family: "Arial", Size: 10},
+			Fill:      excelize.Fill{Type: "pattern", Pattern: 1, Color: []string{hex}},
+			Alignment: &excelize.Alignment{Horizontal: "center", Vertical: "center", WrapText: true},
+			Border:    border,
+		})
+	}
+	fill := func(hex string, center bool) (int, error) {
+		st := &excelize.Style{
+			Font:      &excelize.Font{Family: "Arial", Size: 10},
+			Alignment: &excelize.Alignment{Vertical: "center"},
+			Border:    border,
+		}
+		if hex != "" {
+			st.Fill = excelize.Fill{Type: "pattern", Pattern: 1, Color: []string{hex}}
+		}
+		if center {
+			st.Alignment.Horizontal = "center"
+		}
+		return f.NewStyle(st)
+	}
+	headerStyle, err := headerFill("1F3864")
 	if err != nil {
 		return err
 	}
-	resHeaderStyle, err := newStyle(&excelize.Style{
-		Font:      &excelize.Font{Bold: true, Color: "FFFFFF", Family: "Arial", Size: 10},
-		Fill:      excelize.Fill{Type: "pattern", Pattern: 1, Color: []string{"385723"}},
-		Alignment: &excelize.Alignment{Horizontal: "center", Vertical: "center", WrapText: true},
-		Border:    border,
-	})
+	resHeaderStyle, err := headerFill("385723")
 	if err != nil {
 		return err
 	}
-	susHeaderStyle, err := newStyle(&excelize.Style{
-		Font:      &excelize.Font{Bold: true, Color: "FFFFFF", Family: "Arial", Size: 10},
-		Fill:      excelize.Fill{Type: "pattern", Pattern: 1, Color: []string{"833C0C"}},
-		Alignment: &excelize.Alignment{Horizontal: "center", Vertical: "center", WrapText: true},
-		Border:    border,
-	})
-	if err != nil {
-		return err
-	}
-	plainStyle, err := newStyle(&excelize.Style{
-		Font:      &excelize.Font{Family: "Arial", Size: 10},
-		Alignment: &excelize.Alignment{Vertical: "center"},
-		Border:    border,
-	})
+	susHeaderStyle, err := headerFill("833C0C")
 	if err != nil {
 		return err
 	}
 	tierStyle := make(map[string]int)
 	for _, t := range []Tier{TierA, TierB, TierC, TierD} {
-		id, err := newStyle(&excelize.Style{
-			Font:      &excelize.Font{Family: "Arial", Size: 10},
-			Fill:      excelize.Fill{Type: "pattern", Pattern: 1, Color: []string{t.Hex}},
-			Alignment: &excelize.Alignment{Vertical: "center"},
-			Border:    border,
-		})
-		if err != nil {
+		if tierStyle[t.Code], err = fill(t.Hex, false); err != nil {
 			return err
 		}
-		tierStyle[t.Code] = id
-	}
-	gtStyle := make(map[string]int, 4)
-	for code, hex := range map[string]string{
-		"REF":  "ADD8E6",
-		"HET":  "FFB84D",
-		"ALT":  "FFF066",
-		"MISS": "EDEDED",
-	} {
-		id, err := newStyle(&excelize.Style{
-			Font:      &excelize.Font{Family: "Arial", Size: 10},
-			Fill:      excelize.Fill{Type: "pattern", Pattern: 1, Color: []string{hex}},
-			Alignment: &excelize.Alignment{Horizontal: "center", Vertical: "center"},
-			Border:    border,
-		})
-		if err != nil {
-			return err
-		}
-		gtStyle[code] = id
 	}
 
-	// ── GeneSpace data sheet ──
+	// ── GeneSpace sheet ──
 	const data = "GeneSpace"
 	if err := f.SetSheetName("Sheet1", data); err != nil {
 		return err
@@ -1702,154 +1703,102 @@ func WriteGeneSpaceExcel(rows []GeneSpaceRow, prof Profile, outPath string, resC
 	lastCell, _ := excelize.CoordinatesToCellName(len(excelHeaders), len(rows)+1)
 	_ = f.AutoFilter(data, "A1:"+lastCell, nil)
 
-	// ── Concordant Variants sheet (streamed) ──
-	const varSheet = "Concordant Variants"
+	// ── Variants sheet ──
+	const varSheet = "Variants"
 	if _, err := f.NewSheet(varSheet); err != nil {
 		return err
 	}
-	baseVarHeaders := []string{
-		"Gene", "Tier", "Chrom", "POS", "REF", "ALT",
-		"Concordance", "Mode", "Resistant allele", "Effect", "Impact", "AA change", "Variant score",
-	}
-	varHeaders := make([]string, 0, len(baseVarHeaders)+len(resCols)+len(susCols))
-	varHeaders = append(varHeaders, baseVarHeaders...)
-	varHeaders = append(varHeaders, resCols...)
-	varHeaders = append(varHeaders, susCols...)
-
-	sw, err := f.NewStreamWriter(varSheet)
-	if err != nil {
+	if err := writeVariantsSheet(f, varSheet, vars, variantSheetStyles{
+		header: headerStyle, resHeader: resHeaderStyle, susHeader: susHeaderStyle,
+	}); err != nil {
 		return err
 	}
-	// Set sensible widths before streaming rows.
-	for ci, h := range varHeaders {
-		w := float64(max(len(h)+3, 10))
-		switch h {
-		case "Gene", "AA change":
-			w = 20
-		case "Effect":
-			w = 30
-		case "Tier", "REF", "ALT", "Mode":
-			w = 9
-		}
-		_ = sw.SetColWidth(ci+1, ci+1, min(w, 40))
-	}
-	hdrCells := make([]any, len(varHeaders))
-	for i, h := range varHeaders {
-		st := headerStyle
-		switch {
-		case i >= len(baseVarHeaders) && i < len(baseVarHeaders)+len(resCols):
-			st = resHeaderStyle
-		case i >= len(baseVarHeaders)+len(resCols):
-			st = susHeaderStyle
-		}
-		hdrCells[i] = excelize.Cell{StyleID: st, Value: h}
-	}
-	if err := sw.SetRow("A1", hdrCells); err != nil {
-		return err
-	}
-	varRowNum := 1
-	for _, r := range rows {
-		for _, cv := range r.ConcordantVariants {
-			varRowNum++
-			cells := make([]any, 0, len(varHeaders))
-			cells = append(cells,
-				excelize.Cell{StyleID: tierStyle[r.Tier.Code], Value: r.Gene},
-				excelize.Cell{StyleID: tierStyle[r.Tier.Code], Value: r.Tier.Code},
-				excelize.Cell{StyleID: plainStyle, Value: r.Chrom},
-				excelize.Cell{StyleID: plainStyle, Value: cv.POS},
-				excelize.Cell{StyleID: plainStyle, Value: cv.REF},
-				excelize.Cell{StyleID: plainStyle, Value: cv.ALT},
-				excelize.Cell{StyleID: plainStyle, Value: math.Round(cv.Concordance*1000) / 1000},
-				excelize.Cell{StyleID: plainStyle, Value: cv.Mode},
-				excelize.Cell{StyleID: plainStyle, Value: cv.ResAllele},
-				excelize.Cell{StyleID: plainStyle, Value: cv.Effect},
-				excelize.Cell{StyleID: plainStyle, Value: cv.Impact},
-				excelize.Cell{StyleID: plainStyle, Value: cv.AAChange},
-				excelize.Cell{StyleID: plainStyle, Value: cv.VariantScore},
-			)
-			for i := range resCols {
-				gt := ""
-				if i < len(cv.ResGTs) {
-					gt = cv.ResGTs[i]
-				}
-				cells = append(cells, excelize.Cell{StyleID: gtStyle[classifyGT(gt, cv.REF)], Value: gt})
-			}
-			for i := range susCols {
-				gt := ""
-				if i < len(cv.SusGTs) {
-					gt = cv.SusGTs[i]
-				}
-				cells = append(cells, excelize.Cell{StyleID: gtStyle[classifyGT(gt, cv.REF)], Value: gt})
-			}
-			cellName, _ := excelize.CoordinatesToCellName(1, varRowNum)
-			if err := sw.SetRow(cellName, cells); err != nil {
-				return err
-			}
-		}
-	}
-	if err := sw.Flush(); err != nil {
-		return err
-	}
-	_ = f.SetPanes(varSheet, &excelize.Panes{Freeze: true, YSplit: 1, TopLeftCell: "A2", ActivePane: "bottomLeft"})
-	lastVarCell, _ := excelize.CoordinatesToCellName(len(varHeaders), varRowNum)
-	_ = f.AutoFilter(varSheet, "A1:"+lastVarCell, nil)
 
 	// ── Legend sheet ──
 	const legend = "Legend"
 	if _, err := f.NewSheet(legend); err != nil {
 		return err
 	}
-	legendRows := [][]any{
-		{"Tier", "Label", "Rule"},
-		{TierA.Code, TierA.Label, "Variant score >= 3 and Function score >= 2"},
-		{TierB.Code, TierB.Label, "Variant score >= 2, or a concordant variant and Function score >= 2"},
-		{TierC.Code, TierC.Label, "Function score >= 2, no qualifying concordant variant"},
-		{TierD.Code, TierD.Label, "In the window, nothing else"},
-		{},
-		{"Score", "Value", "Meaning"},
-		{"Variant score", 4, "Concordant HIGH-impact variant (stop gained, frameshift, splice site, start lost)"},
-		{"Variant score", 3, "Concordant MODERATE-impact variant (missense, in-frame indel)"},
-		{"Variant score", 2, "Concordant UTR, splice-region or other LOW-impact (non-synonymous) variant"},
-		{"Variant score", 1, "Concordant variant in the promoter window upstream of the gene"},
-		{"Variant score", 0, "No concordant variant, or only intronic/synonymous/downstream ones"},
-		{"Function score", 3, fmt.Sprintf("PRG pass (identity >= %g%%, query cov >= %g%%, subj cov >= %g%%, len >= %d aa, E <= %g) and a strong term", PrgMinIdentity, PrgMinCoverage, PrgMinSubjectCoverage, PrgMinAlignLen, PrgMaxEvalue)},
-		{"Function score", 2, "PRG pass or a strong term"},
-		{"Function score", 1, "Weak term, weaker PRG hit, or transcription factor"},
-		{"Function score", 0, "Nothing"},
-		{},
-		{"Concordance", "", "Concordance of the top concordant variant (or highest testable variant when none qualify); mean of R and S match fractions, ignoring missing calls"},
-		{"Best mode", "DOM", "Resistant lines carry the allele, susceptible lines do not"},
-		{"Best mode", "REC", "Resistant lines are homozygous for the allele, susceptible lines are not"},
-		{"Best mode", "DOM/REC", "Both patterns fit equally (e.g. R all 1/1, S all 0/0)"},
-		{},
-		{"Variant sheet GT", "Colour", "Meaning"},
-		{"Homozygous REF", "Light blue", "Diploid call matches REF (or 0/0)"},
-		{"Heterozygous", "Orange", "Two distinct alleles called"},
-		{"Homozygous ALT", "Yellow", "Diploid call is homozygous non-REF"},
-		{"Missing", "Gray", "Uncalled or partial missing genotype (./.)"},
-		{},
-		{"Trait profile", prof.Name, prof.Description},
+	type section struct {
+		head []any
+		rows [][]any
+		fill []string // per row, colour of column B ("" none); tier rows fill A-C
 	}
-	for ri, lr := range legendRows {
-		cell, _ := excelize.CoordinatesToCellName(1, ri+1)
-		if err := f.SetSheetRow(legend, cell, &lr); err != nil {
+	sections := []section{
+		{head: []any{"Tier", "Label", "Rule"}, rows: [][]any{
+			{TierA.Code, TierA.Label, "Variant score >= 3 and Function score >= 2"},
+			{TierB.Code, TierB.Label, "Variant score >= 2, or a concordant variant and Function score >= 2"},
+			{TierC.Code, TierC.Label, "Function score >= 2, no qualifying concordant variant"},
+			{TierD.Code, TierD.Label, "In the window, nothing else"},
+		}},
+		{head: []any{"Score", "Value", "Meaning"}, rows: [][]any{
+			{"Variant score", 4, "Concordant HIGH-impact variant (stop gained, frameshift, splice site, start lost)"},
+			{"Variant score", 3, "Concordant MODERATE-impact variant (missense, in-frame indel)"},
+			{"Variant score", 2, "Concordant UTR, splice-region or other LOW-impact (non-synonymous) variant"},
+			{"Variant score", 1, "Concordant variant in the promoter window upstream of the gene"},
+			{"Variant score", 0, "No concordant variant, or only intronic/synonymous/downstream ones"},
+			{"Function score", 3, fmt.Sprintf("PRG pass (identity >= %g%%, query cov >= %g%%, subj cov >= %g%%, len >= %d aa, E <= %g) and a strong term", PrgMinIdentity, PrgMinCoverage, PrgMinSubjectCoverage, PrgMinAlignLen, PrgMaxEvalue)},
+			{"Function score", 2, "PRG pass or a strong term"},
+			{"Function score", 1, "Weak term, weaker PRG hit, or transcription factor"},
+			{"Function score", 0, "Nothing"},
+			{"Concordant variant", "", "Concordance >= --min-concordance: the mean of the R and S fractions that fit a dominant or recessive pattern (missing calls ignored)"},
+		}},
+		{head: []any{"GeneSpace column", "", "Meaning"}, rows: [][]any{
+			{"# Variants", "", "Variants in the gene body plus the promoter window"},
+			{"# Sig SNPs", "", "Of those, effect not upstream, downstream, synonymous, intronic or intergenic"},
+			{"# ResNotSus (DOM)", "", "Of those, susceptible lines all one homozygous code that no resistant line has (resistant lines all called; hets allowed): resistance dominant"},
+			{"# SusNotRes (REC)", "", "Of those, resistant lines all one homozygous code that no susceptible line has (susceptible lines all called; hets allowed): resistance recessive"},
+		}},
+		{head: []any{"Variants sheet", "", "Meaning"}, rows: [][]any{
+			{"Rows", "", "Every variant in the window (exact coordinates, no promoter margin)"},
+			{"CANDIDATE_MARKER", "YES", "Concordant variant: concordance >= --min-concordance"},
+			{"Genotype codes", "", "A/C/G/T homozygous SNP; + longer allele, - shorter allele (indel); M R W S Y K SNP het; 0 indel het; N missing"},
+			{"REF_CODE", "", "Code of the reference allele"},
+			{"INDEL_MULTILEN", "", "TRUE when the site has more than two allele lengths"},
+		}},
+		{head: []any{"Genotype colour", "Colour", "Meaning"}, rows: [][]any{
+			{"Heterozygous", "", "Het code (M R W S Y K 0)"},
+			{"Same as REF", "", "Homozygous for the reference allele (code equals REF_CODE)"},
+			{"Other call", "", "Any other called genotype"},
+			{"Missing", "", "N, not coloured"},
+		}, fill: []string{"FFA500", "ADD8E6", "FFFF00", ""}},
+		{head: []any{"Trait profile", "", "Description"}, rows: [][]any{{prof.Name, "", prof.Description}}},
+	}
+	rowNum := 1
+	for si, sec := range sections {
+		if si > 0 {
+			rowNum++ // blank line between sections
+		}
+		a, _ := excelize.CoordinatesToCellName(1, rowNum)
+		c, _ := excelize.CoordinatesToCellName(3, rowNum)
+		if err := f.SetSheetRow(legend, a, &sec.head); err != nil {
 			return err
 		}
+		_ = f.SetCellStyle(legend, a, c, headerStyle)
+		rowNum++
+		for ri, lr := range sec.rows {
+			a, _ := excelize.CoordinatesToCellName(1, rowNum)
+			if err := f.SetSheetRow(legend, a, &lr); err != nil {
+				return err
+			}
+			if si == 0 {
+				c, _ := excelize.CoordinatesToCellName(3, rowNum)
+				_ = f.SetCellStyle(legend, a, c, tierStyle[lr[0].(string)])
+			}
+			if ri < len(sec.fill) && sec.fill[ri] != "" {
+				b, _ := excelize.CoordinatesToCellName(2, rowNum)
+				id, err := fill(sec.fill[ri], true)
+				if err != nil {
+					return err
+				}
+				_ = f.SetCellStyle(legend, b, b, id)
+			}
+			rowNum++
+		}
 	}
-	_ = f.SetCellStyle(legend, "A1", "C1", headerStyle)
-	_ = f.SetCellStyle(legend, "A7", "C7", headerStyle)
-	_ = f.SetCellStyle(legend, "A23", "C23", headerStyle)
-	for i, t := range []Tier{TierA, TierB, TierC, TierD} {
-		c := fmt.Sprintf("A%d", i+2)
-		e := fmt.Sprintf("C%d", i+2)
-		_ = f.SetCellStyle(legend, c, e, tierStyle[t.Code])
-	}
-	for i, code := range []string{"REF", "HET", "ALT", "MISS"} {
-		cell := fmt.Sprintf("B%d", i+24)
-		_ = f.SetCellStyle(legend, cell, cell, gtStyle[code])
-	}
-	_ = f.SetColWidth(legend, "A", "B", 18)
-	_ = f.SetColWidth(legend, "C", "C", 100)
+	_ = f.SetColWidth(legend, "A", "A", 22)
+	_ = f.SetColWidth(legend, "B", "B", 16)
+	_ = f.SetColWidth(legend, "C", "C", 110)
 
 	idx, _ := f.GetSheetIndex(data)
 	f.SetActiveSheet(idx)

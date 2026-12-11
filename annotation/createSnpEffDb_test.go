@@ -2,6 +2,7 @@ package annotation
 
 import (
 	"compress/gzip"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -182,6 +183,74 @@ func TestStageGffCopiesUnchangedWhenNothingToRename(t *testing.T) {
 	}
 	if readAllMaybeGz(t, staged) != readAllMaybeGz(t, gff) {
 		t.Error("staged GFF differs from source")
+	}
+}
+
+// GWH GFFs open with #OriSeqID= comments, which make snpEff read no features:
+// the staged copy gets ##gff-version 3 first and is otherwise unchanged.
+func TestStageGffAddsVersionHeaderBeforeLeadingComments(t *testing.T) {
+	src := "#OriSeqID=Chr01\tAccession=GWHGICJ00000001.1\n" +
+		"GWHGICJ00000001.1\tEVM\tgene\t1\t9\t.\t-\t.\tID=Cmos01G0000100\n" +
+		"GWHGICJ00000001.1\tEVM\tmRNA\t1\t9\t.\t-\t.\tID=Cmos01G0000100.1;Parent=Cmos01G0000100\n"
+	gff := filepath.Join(t.TempDir(), "gwh.gff3") // not writeGff: it puts ##gff-version 3 first
+	if err := os.WriteFile(gff, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	idx := mustIndex(t, gff)
+	staged := filepath.Join(t.TempDir(), "genes.gff.gz")
+	if n, err := stageGff(gff, staged, idx); err != nil || n != 0 {
+		t.Fatalf("stageGff = %d, %v", n, err)
+	}
+	if got, want := readAllMaybeGz(t, staged), "##gff-version 3\n"+src; got != want {
+		t.Errorf("staged GFF:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+// A bgzipped GFF is several gzip members back to back. snpEff reads only the
+// first, so stageGff must write the whole GFF as a single member.
+func TestStageGffWritesBgzipAsOneGzipMember(t *testing.T) {
+	part1 := "##gff-version 3\nchr1\tEVM\tgene\t1\t9\t.\t+\t.\tID=g1\n" +
+		"chr1\tEVM\tmRNA\t1\t9\t.\t+\t.\tID=g1.1;Parent=g1\n"
+	part2 := "chr2\tEVM\tgene\t1\t9\t.\t+\t.\tID=g2\n" +
+		"chr2\tEVM\tmRNA\t1\t9\t.\t+\t.\tID=g2.1;Parent=g2\n"
+	gff := filepath.Join(t.TempDir(), "bgzf.gff3.gz")
+	f, err := os.Create(gff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, part := range []string{part1, part2} {
+		zw := gzip.NewWriter(f)
+		if _, err := zw.Write([]byte(part)); err != nil {
+			t.Fatal(err)
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	idx := mustIndex(t, gff)
+	staged := filepath.Join(t.TempDir(), "genes.gff.gz")
+	if _, err := stageGff(gff, staged, idx); err != nil {
+		t.Fatal(err)
+	}
+	sf, err := os.Open(staged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sf.Close()
+	zr, err := gzip.NewReader(sf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zr.Multistream(false) // read the way snpEff does: first member only
+	first := new(strings.Builder)
+	if _, err := io.Copy(first, zr); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := first.String(), part1+part2; got != want {
+		t.Errorf("first gzip member of staged GFF:\n%s\nwant:\n%s", got, want)
 	}
 }
 

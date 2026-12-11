@@ -27,6 +27,11 @@ genome lists FIXES, which repair a real error in the source GFF3:
   seqids:report rename seqids to the reference's names via NCBI's
                assembly_report.txt (GenBank-Accn -> Sequence-Name), checked
                against the reference .fai lengths
+  reparent     point exon/CDS lines whose Parent= is a gene at that gene's
+               only mRNA (refused if a gene has more than one)
+A CDS or protein given as 'gffread' has no source file: it is made with
+gffread (-x CDS, -y protein) from the standard GFF3 written just before it
+and the reference FASTA in assembly/; gffread's '.' stop codon becomes '*'.
 ID differences between the GFF3 and the FASTA records (gene-named records,
 transcript:/mRNA:/rna- prefixes, NCBI protein_id) are NOT edited here:
 genome-whisperer CreateSnpEffDB reconciles them when it stages the files.
@@ -68,8 +73,15 @@ SELECTION = {
     'maxima/v1.1': dict(gff='Cmaxima_v1.1.gff3', cds='Cmaxima_CDS_v1.1.fa', protein='Cmaxima_pep_v1.1.fa'),
     'maxima/v2': dict(gff='Cmaxima_Rimu_v2.gff3', cds='Cmaxima_Rimu_v2_CDS.fa', protein='Cmaxima_Rimu_v2_pep.fa'),
     'melon/v4': dict(gff='DHL92_v4.gff3.gz', cds='DHL92_CDS_v4.fa.gz', protein='DHL92_pep_v4.fa.gz'),
+    'moschata/PKUMo': dict(gff='GWHGICJ00000000.1.gff.gz', cds='GWHGICJ00000000.1.CDS.fasta.gz', protein='GWHGICJ00000000.1.Protein.faa.gz',
+                       note='GWH accessions: genome-whisperer maps them to the GFF IDs'),
+    'moschata/PKUMo_T2T': dict(gff='PKUMo.gff3', cds='CDS.fasta', protein='Protein.pep',
+                       note='PumpkinDB (omicsplant.cn) release used in the paper; not the GWH assembly in moschata/PKUMo'),
     'moschata/v1': dict(gff='Cmoschata_v1.gff3', cds='Cmoschata_CDS_v1.fa', protein='Cmoschata_pep_v1.fa'),
     'moschata/v2': dict(gff='Cmoschata_Rifu_v2.gff3', cds='Cmoschata_Rifu_v2_CDS.fa', protein='Cmoschata_Rifu_v2_pep.fa'),
+    'onion/DHW30006': dict(gff='DHW30006.final.gff3', cds='gffread', protein='gffread', fixes=['reparent', 'phase'],
+                       note='no CDS/protein FASTA published (figshare 28079846 has genome + GFF only): made with gffread; '
+                            'source exon/CDS lines name the gene as Parent and CDS phase is "."'),
     'onion/DH066619': dict(gff='DH066619.t2t.gene.split.gff', cds='cds.fa', protein='proteins.fa'),
     'pepo/C39': dict(gff='Cpepo_C39.gff3', cds='Cpepo_C39_CDS.fa', protein='Cpepo_C39_pep.fa'),
     'pepo/v4.1': dict(gff='Cpepo_v4.1.gff3', cds='Cpepo_CDS_v4.1.fa', protein='Cpepo_pep_v4.1.fa'),
@@ -104,8 +116,6 @@ SELECTION = {
     'watermelon/v2.5_97103': dict(gff='97103_v2.5.gff3', cds='97103_CDS_v2.5.fa', protein='97103_pep_v2.5.fa'),
 }
 NOT_STANDARDISED = {
-    'moschata/PKUMo': 'no CDS FASTA: CreateSnpEffDB needs one',
-    'onion/DHW30006': 'no CDS or protein FASTA',
     'onion/GCA_030765085.1_ASM3076508v1': 'no annotation',
     'beans/BAT93': 'no annotation',
     'maxima/HZAU': 'no annotation',
@@ -185,7 +195,7 @@ def fix_phase(lines):
         cum = -int(first) if first in ('1', '2') else 0
         for i in segs:
             c = lines[i].split('\t')
-            want = str((3 - cum % 3) % 3) if i != segs[0] else c[7]
+            want = str((3 - cum % 3) % 3) if i != segs[0] else (c[7] if c[7] in ('0', '1', '2') else '0')
             if c[7] != want:
                 c[7] = want
                 lines[i] = '\t'.join(c)
@@ -194,12 +204,70 @@ def fix_phase(lines):
     return lines, changed
 
 
+def fix_reparent(lines):
+    """exon/CDS Parent= gene -> the gene's only mRNA; return (lines, n_changed)."""
+    tx = {}
+    for l in lines:
+        c = l.split('\t')
+        if len(c) >= 9 and c[2] in ('mRNA', 'transcript'):
+            a = dict(kv.split('=', 1) for kv in c[8].strip().strip(';').split(';') if '=' in kv)
+            for g in a.get('Parent', '').split(','):
+                tx.setdefault(g, []).append(a['ID'])
+    multi = [g for g, t in tx.items() if len(t) > 1]
+    if multi:
+        raise SystemExit(f'reparent: {len(multi)} genes have several mRNAs, e.g. {multi[:3]}')
+    changed = 0
+    for i, l in enumerate(lines):
+        c = l.split('\t')
+        if len(c) >= 9 and c[2] in ('exon', 'CDS'):
+            new = re.sub(r'(^|;)(\s*Parent=)([^;]+)',
+                         lambda m: m.group(1) + m.group(2) + ','.join(tx.get(p, [p])[0] for p in m.group(3).split(',')),
+                         c[8])
+            if new != c[8]:
+                c[8] = new; lines[i] = '\t'.join(c); changed += 1
+    return lines, changed
+
+
+def ref_fasta(genome):
+    a = os.path.join(ROOT, genome, 'assembly')
+    fas = sorted(f[:-4] for f in os.listdir(a) if f.endswith('.fai') and 'masked' not in f
+                 and not f[:-4].endswith('.gz') and os.path.exists(os.path.join(a, f[:-4])))
+    if not fas:
+        raise SystemExit(f'{genome}: no uncompressed indexed reference FASTA in {a}')
+    return os.path.join(a, fas[0])
+
+
+def gffread_fasta(genome, gff, role):
+    """Run gffread on the standard GFF; yield the FASTA text (protein stops '.' -> '*')."""
+    ref = ref_fasta(genome)
+    flag = '-x' if role == 'cds' else '-y'
+    # gffread cannot read gzip: give it the GFF decompressed
+    import tempfile
+    with tempfile.NamedTemporaryFile('w', suffix='.gff3', dir=os.environ.get('TMPDIR')) as t:
+        with op(gff) as f:
+            for chunk in iter(lambda: f.read(1 << 22), ''):
+                t.write(chunk)
+        t.flush()
+        r = subprocess.run(['gffread', t.name, '-g', ref, flag, '/dev/stdout'], capture_output=True)
+    if r.returncode != 0:
+        raise SystemExit(f'{genome}: gffread {flag} failed: {r.stderr[-500:].decode(errors="replace")}')
+    if r.stderr.strip():
+        print(f'{genome}: gffread {flag}: {r.stderr[-500:].decode(errors="replace")}', file=sys.stderr)
+    out = r.stdout.decode()
+    if role == 'protein':
+        out = '\n'.join(l if l.startswith('>') else l.replace('.', '*') for l in out.split('\n'))
+    return out, ref
+
+
 def transform_gff(genome, sel, src):
     """Return (content, modifications, n_changed) for a GFF needing fixes."""
     lines = op(src).read().split('\n')
     mods, n = [], 0
     for fx in sel.get('fixes', []):
-        if fx == 'phase':
+        if fx == 'reparent':
+            lines, k = fix_reparent(lines)
+            mods.append(f'exon/CDS Parent= moved from gene to its mRNA on {k} lines'); n += k
+        elif fx == 'phase':
             lines, k = fix_phase(lines)
             mods.append(f'phase recomputed on {k} CDS lines'); n += k
         elif fx.startswith('seqids:'):
@@ -277,8 +345,13 @@ def do_genome(genome, sel):
     old = read_manifest(mpath)
     rows, report = [], []
     for role, suffix in ROLES:
-        src = os.path.join(ann, sel[role])
         dst = os.path.join(ann, f'{sp}_{ver}_{suffix}')
+        if sel[role] == 'gffread':
+            rows_r, rep_r = gffread_role(genome, sel, role, dst, os.path.join(ann, f'{sp}_{ver}_genes.gff3.gz'),
+                                         old.get(role))
+            rows += rows_r; report += rep_r
+            continue
+        src = os.path.join(ann, sel[role])
         if not os.path.exists(src):
             raise SystemExit(f'{genome}: {role} source {src} missing')
         src_md5 = md5_file(src)
@@ -327,6 +400,41 @@ def do_genome(genome, sel):
                 f.write('\t'.join(r.get(c, '') for c in MANIFEST_COLS) + '\n')
         os.replace(mpath + '.tmp', mpath)
     return report
+
+
+def gffread_role(genome, sel, role, dst, std_gff, prev):
+    """CDS or protein made by gffread from the standard GFF3 and the reference."""
+    if not os.path.exists(std_gff):
+        if not WRITE:
+            return [], [(role, 'would create', os.path.basename(dst), 'gffread (after the GFF)')]
+        raise SystemExit(f'{genome}: {std_gff} missing for gffread')
+    gff_md5 = md5_file(std_gff)
+    srcname = f'gffread {"-x" if role == "cds" else "-y"} {os.path.basename(std_gff)}'
+    if prev and os.path.exists(dst) and prev['source_md5'] == gff_md5 and prev['source_file'] == srcname \
+            and prev['script'] == SCRIPT:
+        return [prev], [(role, 'up to date', os.path.basename(dst), prev['modification'])]
+    state = 'STALE -> rewrite' if os.path.exists(dst) else 'create'
+    if not WRITE:
+        return [], [(role, f'would {state}', os.path.basename(dst), 'gffread')]
+    text, ref = gffread_fasta(genome, std_gff, role)
+    tmp, out_md5 = write_bgzip([text], dst)
+    h = hashlib.md5()
+    with gzip.open(tmp, 'rb') as f:
+        for b in iter(lambda: f.read(1 << 22), b''):
+            h.update(b)
+    if h.hexdigest() != out_md5:
+        os.remove(tmp)
+        raise SystemExit(f'{genome}: {role} bgzip round-trip md5 mismatch')
+    if os.path.exists(dst):
+        os.chmod(dst, 0o644)
+    os.replace(tmp, dst)
+    os.chmod(dst, 0o444)
+    mod = (f'made by gffread {"-x" if role == "cds" else "-y"} from the standard GFF3 and '
+           f'assembly/{os.path.basename(ref)}' + ("; stop '.' -> '*'" if role == 'protein' else ''))
+    row = dict(role=role, standard_file=os.path.basename(dst), source_file=srcname, source_md5=gff_md5,
+               source_content_md5='', content_md5=out_md5, records=str(text.count('>')), modification=mod,
+               note='', created=datetime.datetime.now().strftime('%Y-%m-%d %H:%M'), script=SCRIPT)
+    return [row], [(role, state, os.path.basename(dst), mod)]
 
 
 def write_readme():
